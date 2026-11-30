@@ -151,7 +151,7 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
  // Authenticate the original installation and immutable release, but authorize
  // each root independently. Descendants are resolved by the native broker.
  const roleOf=(grant:WorkspaceGrant)=>grant.role??(grant.permissions.includes("write")?"workspace":"reference");
- const matches=(bound:Bound|undefined,grant:WorkspaceGrant):bound is Bound=>!!bound&&bound.id===grant.id&&bound.root===grant.canonicalRoot&&bound.revision===grant.revision&&bound.role===roleOf(grant)&&bound.rootIdentity.device===grant.rootIdentity.device&&bound.rootIdentity.inode===grant.rootIdentity.inode;
+ const matches=(bound:Bound|undefined,grant:WorkspaceGrant):boolean=>!!bound&&bound.id===grant.id&&bound.root===grant.canonicalRoot&&bound.revision===grant.revision&&bound.role===roleOf(grant)&&bound.rootIdentity.device===grant.rootIdentity.device&&bound.rootIdentity.inode===grant.rootIdentity.inode;
  const validateBound=(b:Bound)=>{
   if(!b||typeof b.id!=="string"||!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(b.id)||!b.artifacts||typeof b.root!=="string"||!b.rootIdentity||b.presign_sha256!==proof.build.release_sha256||b.code_sha256!==proof.build.code_sha256||!Number.isSafeInteger(b.revision)||b.revision<1||!["workspace","reference"].includes(b.role))blocked("Invalid grant binding");
  };
@@ -361,7 +361,7 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
  const selected=registry.list();
  for(const grant of selected){
   const original=originalBindings.get(grant.id);
-  if(matches(original,grant)){
+  if(original&&matches(original,grant)){
    const dir=path.join(installationRoot,grant.id);
    await validateInstalled(grant,original,dir);
    bindings.set(grant.id,original);bindingDirectories.set(grant.id,dir);

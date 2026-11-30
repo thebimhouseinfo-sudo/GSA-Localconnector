@@ -42,7 +42,7 @@ export function withMacDirectoryCopies(base:NativeScopedFiles,directoryCopies:Na
   supportedOperations:Object.freeze([...new Set([...(base.supportedOperations??legacy),"copy_directory" as const])]),
   ...(base.workspaceBindingState?{workspaceBindingState:base.workspaceBindingState.bind(base)}:{}),
   read:base.read.bind(base),createExclusive:base.createExclusive.bind(base),replaceIfHash:base.replaceIfHash.bind(base),makeDirectory:base.makeDirectory.bind(base),copyExclusive:base.copyExclusive.bind(base),moveExclusive:base.moveExclusive.bind(base),trashIfHash:base.trashIfHash.bind(base),
-  ...(recovery?{recoverableMutations:{replaceIfHash:recovery.replaceIfHash.bind(recovery),trashIfHash:recovery.trashIfHash.bind(recovery),...(recovery.readTransaction?{readTransaction:recovery.readTransaction.bind(recovery)}:{})}}:{}),
+  ...(recovery?{recoverableMutations:{...(recovery.supportsWorkspace?{supportsWorkspace:recovery.supportsWorkspace.bind(recovery)}:{}),replaceIfHash:recovery.replaceIfHash.bind(recovery),trashIfHash:recovery.trashIfHash.bind(recovery),...(recovery.readTransaction?{readTransaction:recovery.readTransaction.bind(recovery)}:{})}}:{}),
   directoryCopies:{inspect:directoryCopies.inspect.bind(directoryCopies),copy:directoryCopies.copy.bind(directoryCopies),readCopy:directoryCopies.readCopy.bind(directoryCopies)}
  };
 }
