@@ -100,6 +100,25 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
   let resolvedGrantDirectory=options.grantDirectory;
   const grantDirectory=()=>resolvedGrantDirectory??(resolvedGrantDirectory=identityDirectory());
   let scopeDesynchronized=false,scopeQueue:Promise<void>=Promise.resolve();
+  // The role permissions describe a durable grant, not native write readiness.
+  // Read the current backend, especially AFTER onScopeChanged reloads it.
+  // These fields are advisory; every operation still performs its own checks.
+  const workspaceFileState=(grant:WorkspaceGrant)=>{
+    if(!grant.permissions.includes("write"))return {file_write_state:"NOT_GRANTED",file_write_backend_available:false};
+    if(scopeDesynchronized)return {file_write_state:"SCOPE_UNKNOWN",file_write_backend_available:false};
+    const backend=fileBackendState();
+    if(backend.fileBlockedReason==="Scoped file grant set changed")return {
+      file_write_state:"REQUIRES_SIGNED_REINSTALL",file_write_backend_available:false,
+      file_write_blocked_reason:backend.fileBlockedReason
+    };
+    const available=protectedStateCapability().available&&controlStore!==null&&!!backend.files&&
+      allFileOperations.some(name=>name!=="copy_directory"&&(backend.files!.supportedOperations===undefined||backend.files!.supportedOperations.includes(name)));
+    return {
+      file_write_state:available?"BACKEND_AVAILABLE":"UNAVAILABLE",
+      file_write_backend_available:available,
+      ...(available?{}:{file_write_blocked_reason:backend.fileBlockedReason??"Verified native write backend and controller required"})
+    };
+  };
   const assertSynchronized=()=>{if(scopeDesynchronized)throw new ConnectorError("RESULT_UNKNOWN","Scope state is uncertain; reload the protected registry in a fresh dispatcher");};
   const authorizeScope=async()=>{assertSynchronized();if(controlStore)await requireCurrentControl();};
   const serializeScope=<T>(operation:()=>Promise<T>):Promise<T>=>{
@@ -280,7 +299,7 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
            ...processHistory(),restartRecovery:options.processPersistence?.store.health?.().admission_blocked?"degraded-process-journal":"blocked"};}break;
         case "list_workspaces":
           if(Object.keys(args).length) throw Error("INVALID_ARGUMENTS");
-          result=registry.list().map(g=>({workspace_id:g.id,role:g.role??null,permissions:g.permissions,revision:g.revision}));break;
+          result=registry.list().map(g=>({workspace_id:g.id,role:g.role??null,permissions:g.permissions,revision:g.revision,...workspaceFileState(g)}));break;
         case "inspect_workspace_recovery":
           requireProtectedState();
           if(Object.keys(args).length)throw Error("INVALID_ARGUMENTS");
@@ -291,7 +310,7 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
         case "get_workspace":
           if(typeof args.workspace_id!=="string"||Object.keys(args).length!==1) throw Error("INVALID_ARGUMENTS");
           {const g=registry.get(args.workspace_id);if(!g) throw Error("WORKSPACE_NOT_FOUND");
-          result={workspace_id:g.id,role:g.role??null,permissions:g.permissions,revision:g.revision};}break;
+          result={workspace_id:g.id,role:g.role??null,permissions:g.permissions,revision:g.revision,...workspaceFileState(g)};}break;
         case "bind_workspaces":
           requireProtectedState();
           if(args.inspect_recovery===true&&Object.keys(args).length===1){
@@ -355,7 +374,7 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
                admission.set(item.id,resumed);
              }
              await options.onScopeChanged?.("bind");
-             return bound.map(item=>({workspace_id:item.id,root:item.root,role:item.grant.role??null,permissions:item.grant.permissions,revision:item.grant.revision,
+             return bound.map(item=>({workspace_id:item.id,root:item.root,role:item.grant.role??null,permissions:item.grant.permissions,revision:item.grant.revision,...workspaceFileState(item.grant),
                ...(retiredProcesses.length?{retired_stale_processes:retiredProcesses}:{ }),
                ...(admission.get(item.id)===false?{managed_processes:{state:"UNKNOWN",reason:"Process admission remains fenced: previous managed work is not confirmed stopped"}}:{})}));
            });
