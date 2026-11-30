@@ -74,7 +74,7 @@ export async function bootstrapMcpTools(registry:WorkspaceRegistry,identityRoot=
  let files:Awaited<ReturnType<typeof loadMacScopedFiles>>|null=null;
  let fileBlockedReason:string|undefined;
  let directoryCopyBlockedReason:string|undefined;
- const reloadFiles=async(provisionRuntimeGrants:readonly string[] = [])=>{
+ const reloadFiles=async(provisionRuntimeGrants:readonly string[] = [],startup=false)=>{
   // Revalidate each root from signed proofs; never reuse stale in-memory grants.
   files=null;
   fileBlockedReason=undefined;
@@ -82,7 +82,8 @@ export async function bootstrapMcpTools(registry:WorkspaceRegistry,identityRoot=
   if(process.platform==="darwin"&&owner?.lockFD===3){
    try{
     const authorize=(workspaceId:string,permission:WorkspacePermission)=>authorizeMcpWorkspace(registry,workspaceId,identityRoot,permission);
-    const base=await (fileLoaders?.base??loadMacScopedFiles)(registry,path.join(identityRoot,"scoped-files"),{ownerLockFD:owner.lockFD,authorize,provisionRuntimeGrants});
+    const base=await (fileLoaders?.base??loadMacScopedFiles)(registry,path.join(identityRoot,"scoped-files"),{ownerLockFD:owner.lockFD,authorize,provisionRuntimeGrants,
+      ...(startup?{authorizeStartupProvision:async(id:string,permission:WorkspacePermission)=>{await requirePersistedGrant(registry,id,identityRoot,permission);}}:{})});
     files=base;
     try{
      const directory=await (fileLoaders?.directory??loadCheckedMacDirectoryInstallation)(registry,path.join(identityRoot,"directory-copy"),base,{ownerLockFD:owner.lockFD,authorize});
@@ -93,7 +94,7 @@ export async function bootstrapMcpTools(registry:WorkspaceRegistry,identityRoot=
   }else fileBlockedReason="Scoped Mac files require the verified Mac owner lifetime";
   if(!files)directoryCopyBlockedReason=fileBlockedReason;
  };
- await reloadFiles();
+ await reloadFiles(registry.list().map(g=>g.id),true);
  let blockedReason:string|undefined;
  void installationRoot; // Retain stable argument position for existing callers; legacy VM is disabled.
  if(process.platform==="darwin"&&owner?.lockFD===3){

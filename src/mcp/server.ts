@@ -120,6 +120,7 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
     return {
       file_write_state:available?"BACKEND_AVAILABLE":"UNAVAILABLE",
       file_write_backend_available:available,
+      file_recovery_backend_available:available&&!!backend.files?.recoverableMutations&&(backend.files.recoverableMutations.supportsWorkspace?.(grant.id)??true),
       ...(available?{}:{file_write_blocked_reason:backend.fileBlockedReason??"Verified native write backend and controller required"})
     };
   };

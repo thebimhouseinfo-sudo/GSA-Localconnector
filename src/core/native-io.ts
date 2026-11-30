@@ -37,6 +37,8 @@ export interface NativeDirectoryCopies {
  readCopy(copyId:string):Promise<DirectoryCopyOutcome>;
 }
 export interface NativeRecoverableFileMutations {
+ /** Optional per-root readiness. Absence retains the legacy all-root contract. */
+ readonly supportsWorkspace?:(workspaceId:string)=>boolean;
  replaceIfHash(ref:ScopedFileRef,bytes:Uint8Array,expectedSha256:string):Promise<FileTransactionOutcome>;
  trashIfHash(ref:ScopedFileRef,expectedSha256:string):Promise<FileTransactionOutcome>;
  /** Explicit readback only; never retries a native mutation. */

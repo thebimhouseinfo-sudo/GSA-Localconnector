@@ -13,6 +13,7 @@ import type {WorkspaceGrant,WorkspacePermission} from "../core/contracts.js";
 import {validateWorkspaceRelative} from "../core/workspace-path.js";
 import {identityDirectory} from "../local/identity.js";
 import {verifyMacOwner} from "../local/mac-owner.js";
+import {runtimeGrantDirectory} from "./macos-runtime-grant.js";
 import {MAC_FILE_RECOVERY_ACTIVATION_BLOCKED} from "./macos-file-recovery.js";
 import {requireMacRecoveryQualification} from "./macos-recovery-evidence.js";
 import {loadCheckedMacRecoveryInstallation} from "./macos-recovery-installation.js";
@@ -94,12 +95,16 @@ async function command(executable:string,args:string[],input:string,max:number,o
   stdout.on("data",(b:Buffer)=>{if(output.length+b.length>max)abort("MUTATION_OUTCOME_UNKNOWN: output limit");else output=Buffer.concat([output,b]);});stderr.on("data",(b:Buffer)=>{diagnostics+=b.length;if(diagnostics>65536)abort("Helper diagnostics limit");});child.on("error",e=>{error=e;});stdin.on("error",()=>{});child.on("close",code=>{clearTimeout(timer);if(error||code!==0)reject(error??Error("MUTATION_OUTCOME_UNKNOWN: helper failed"));else resolve(output);});stdin.end(input);
  });
 }
-type Bound={id:string;root:string;rootIdentity:{device:string;inode:string};revision:number;role:"workspace"|"reference";artifacts:Record<string,string>;presign_sha256:string;code_sha256:string};
+type RecoveryBinding={root:string;rootIdentity:{device:string;inode:string};artifacts:Record<string,string>;code_sha256:string};
+type Bound={id:string;root:string;rootIdentity:{device:string;inode:string};revision:number;role:"workspace"|"reference";artifacts:Record<string,string>;presign_sha256:string;code_sha256:string;recovery?:RecoveryBinding};
 export interface MacScopedFilesOptions {
  ownerLockFD?:3;
  authorize?:(workspaceId:string,permission:WorkspacePermission)=>Promise<void>;
- /** Only IDs explicitly selected by a successful controller bind. */
+ /** IDs explicitly selected by a successful controller bind or the durable
+  * registry of a verified owner during startup. */
  provisionRuntimeGrants?:readonly string[];
+ /** Startup performs private provisioning, not workspace I/O. */
+ authorizeStartupProvision?:(workspaceId:string,permission:WorkspacePermission)=>Promise<void>;
 }
 /** Host-only proposed extension; not in shared MCP catalog and not automatically active. */
 export interface MacScopedNativeFiles extends NativeScopedFiles {
@@ -166,7 +171,7 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
  if(runtimeEnabled)await protectRecoveryRoots();
  const runtimeRoot=path.join(installationRoot,".runtime-grants-v1");
  const selectedForProvision=new Set(runtimeEnabled?options.provisionRuntimeGrants??[]:[]);
- const runtimeDirectory=(grant:WorkspaceGrant)=>path.join(runtimeRoot,sha(JSON.stringify([grant.id,grant.canonicalRoot,grant.rootIdentity.device,grant.rootIdentity.inode,grant.revision,roleOf(grant),[...grant.permissions].sort()])));
+ const runtimeDirectory=(grant:WorkspaceGrant)=>runtimeGrantDirectory(installationRoot,grant);
  const exists=async(p:string)=>{try{await fs.lstat(p);return true;}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return false;throw error;}};
  const grantSyncRequired=():never=>{throw Object.assign(Error("Signed runtime workspace grant is not ready; inspect or explicitly rebind the workspace"),{code:"FILE_GRANT_SYNC_REQUIRED"});};
  const bindingState=(id:string):"CURRENT"|"PENDING_RUNTIME_GRANT"=>{
@@ -183,7 +188,7 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
  }
  async function provisionRuntimeBinding(grant:WorkspaceGrant,final:string):Promise<void>{
   if(!runtimeEnabled||options.ownerLockFD!==3||!options.authorize||!selectedForProvision.has(grant.id))grantSyncRequired();
-  const authorize=options.authorize!;
+  const authorize=options.authorizeStartupProvision??options.authorize!;
   const permission=grant.permissions.includes("write")?"write":"read";
   const selected=await assertMacFileInstallationSeparated(registry,installationRoot);
   await verifyMacOwner(path.dirname(installationRoot));
@@ -218,11 +223,65 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
    const bound:Bound={id:grant.id,root:grant.canonicalRoot,rootIdentity:grant.rootIdentity,revision:grant.revision,role,artifacts,presign_sha256:proof.build.release_sha256,code_sha256:proof.build.code_sha256};
    await validateBundle(app,bound,await protectedRead(infoFile,65536));
    if(await normalizedCodeSha256(binary)!==proof.build.code_sha256)blocked("Runtime broker release code changed");
+   // Recovery uses separately qualified code and a private same-volume capture
+   // root. Never substitute the BASE broker for compare-and-mutate operations.
+   if(role==="workspace"&&typeof proof.recoveryQualification==="string"){
+    const qualified=requireMacRecoveryQualification(Buffer.from(proof.recoveryQualification,"utf8"),proof.recoveryBuild);
+    if(qualified.host_release!==os.release()||qualified.arch!==process.arch)blocked("Recovery qualification differs");
+    const recoveryRelease=await protectedRead(path.join(installationRoot,"release-recovery-broker"),16*1024*1024);
+    if(sha(recoveryRelease)!==qualified.release_sha256)blocked("Qualified recovery release changed");
+    const recoveryParent=path.join(path.dirname(installationRoot),"file-recovery");
+    try{await fs.mkdir(recoveryParent,{mode:0o700});}catch(error){if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error;}
+    await protectedDirectory(recoveryParent);
+    // A different-volume workspace can still receive the BASE grant. Recovery
+    // requires a separately approved private same-volume capture location.
+    const parentStat=await fs.lstat(recoveryParent,{bigint:true});
+    if(String(parentStat.dev)===grant.rootIdentity.device){
+     const recoveryRoot=path.join(recoveryParent,grant.id+"-r"+grant.revision);
+     try{await fs.mkdir(recoveryRoot,{mode:0o700});}catch(error){if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error;}
+     await protectedDirectory(recoveryRoot);
+     await assertMacFileInstallationSeparated(registry,recoveryRoot);
+     const rs=await fs.lstat(recoveryRoot,{bigint:true}),rootIdentity={device:String(rs.dev),inode:String(rs.ino)};
+     if(rootIdentity.device!==grant.rootIdentity.device)blocked("Recovery volume changed");
+     // Never adopt an occupied root without an authenticated binding.
+     const entries=await fs.opendir(recoveryRoot);try{if(await entries.read())blocked("Unbound recovery root is occupied");}finally{await entries.close();}
+     const recApp=path.join(stage,"RecoveryBroker.app"),recContents=path.join(recApp,"Contents"),recMacos=path.join(recContents,"MacOS"),recBinary=path.join(recMacos,"recovery-broker");
+     for(const dir of [recApp,recContents,recMacos])await fs.mkdir(dir,{mode:0o700});
+     await fs.writeFile(recBinary,recoveryRelease,{mode:0o500,flag:"wx"});
+     const recInfo={CFBundleExecutable:"recovery-broker",CFBundleIdentifier:"local.gsa.recovery."+grant.id,CFBundleName:"RecoveryBroker",CFBundlePackageType:"APPL",CFBundleVersion:"1",GSARecoveryProtocol:"gsa-file-recovery-v1",GSAWorkspaceRoot:grant.canonicalRoot,GSARecoveryRoot:recoveryRoot,GSAWorkspaceID:grant.id,GSARevision:grant.revision,GSADevice:grant.rootIdentity.device,GSAInode:grant.rootIdentity.inode,GSARecoveryDevice:rootIdentity.device,GSARecoveryInode:rootIdentity.inode};
+     const recInfoFile=path.join(recContents,"Info.plist"),recEntitlementFile=path.join(stage,"recovery-entitlements.plist");
+     const recProfile={"com.apple.security.app-sandbox":true,"com.apple.security.temporary-exception.files.absolute-path.read-write":[grant.canonicalRoot+"/",recoveryRoot+"/"]};
+     await fs.writeFile(recInfoFile,await plist(recInfo),{mode:0o600,flag:"wx"});
+     await fs.writeFile(recEntitlementFile,await plist(recProfile),{mode:0o600,flag:"wx"});
+     await command("/usr/bin/codesign",["--force","--sign","-","--entitlements",recEntitlementFile,recApp],"",65536,3);
+     const recSignature=path.join(recContents,"_CodeSignature");await fs.chmod(recSignature,0o700);await fs.chmod(path.join(recSignature,"CodeResources"),0o600);
+     await command("/usr/bin/codesign",["--verify","--strict",recApp],"",65536);
+     const signed=await command("/usr/bin/codesign",["--display","--entitlements",":-",recApp],"",65536);
+     const observed=JSON.parse((await command("/usr/bin/plutil",["-convert","json","-o","-","-"],signed.toString("utf8"),65536)).toString());
+     if(!isDeepStrictEqual(observed,recProfile)||await normalizedCodeSha256(recBinary)!==qualified.code_sha256)blocked("Runtime recovery code or profile changed");
+     const recArtifacts:Record<string,string>={};
+     for(const name of ["Contents/MacOS/recovery-broker","Contents/Info.plist","Contents/_CodeSignature/CodeResources"])recArtifacts[name]=sha(await protectedRead(path.join(recApp,name),16*1024*1024));
+     const after=await fs.lstat(recoveryRoot,{bigint:true});if(String(after.dev)!==rootIdentity.device||String(after.ino)!==rootIdentity.inode)blocked("Runtime recovery root changed");
+     await assertMacFileInstallationSeparated(registry,recoveryRoot);
+     bound.recovery={root:recoveryRoot,rootIdentity,artifacts:recArtifacts,code_sha256:qualified.code_sha256};
+    }
+   }
    const body=JSON.stringify({format:"gsa-runtime-root-v1",release_sha256:proof.build.release_sha256,code_sha256:proof.build.code_sha256,binding:bound});
    const record=path.join(stage,"binding.json");
    await fs.writeFile(record,JSON.stringify({body,hmac:createHmac("sha256",key).update(body).digest("hex")}),{mode:0o600,flag:"wx"});
    const sync=async(file:string)=>{const handle=await fs.open(file,constants.O_RDONLY|constants.O_NOFOLLOW);try{await handle.sync();}finally{await handle.close();}};
-   for(const file of [binary,infoFile,entitlementFile,path.join(signature,"CodeResources"),record,signature,macos,contents,app,stage])await sync(file);
+   // Every private staged file and directory must be durable before publication.
+   const syncTree=async(dir:string):Promise<void>=>{
+    await protectedDirectory(dir);
+    for(const entry of await fs.readdir(dir,{withFileTypes:true})){
+     const file=path.join(dir,entry.name);
+     if(entry.isDirectory())await syncTree(file);
+     else{await protectedRead(file,16*1024*1024);await sync(file);}
+    }
+    await sync(dir);
+   };
+   await syncTree(stage);
+   if(bound.recovery){await sync(bound.recovery.root);await sync(path.dirname(bound.recovery.root));}
    await verifyMacOwner(path.dirname(installationRoot));
    const checked=await assertMacFileInstallationSeparated(registry,installationRoot);
    await assertMacFileInstallationSeparated(registry,path.dirname(installationRoot));
