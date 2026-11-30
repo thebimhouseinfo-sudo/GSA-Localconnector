@@ -7,7 +7,7 @@ import {FileTransactionError,fileTransactionOutcome,type FileTransactionIntent,t
 /** Uncertain outcomes deliberately have no synthetic legacy receipt fields. */
 export type RecoverableMutationResult=MutationReceipt|(FileTransactionOutcome & Partial<Record<keyof MutationReceipt,never>>);
 const MAX_BYTES=8*1024*1024;
-export class MutationError extends Error {constructor(public readonly code:"INVALID_ARGUMENTS"|"FILE_TOO_LARGE",message:string){super(message);}}
+export class MutationError extends Error {constructor(public readonly code:"INVALID_ARGUMENTS"|"FILE_TOO_LARGE"|"SECURITY_BLOCKED",message:string){super(message);}}
 function validate(ref:ScopedFileRef):void{
  if(!ref.workspace_id)throw new MutationError("INVALID_ARGUMENTS","Missing Workspace");
  validateWorkspaceRelative(ref.path);
