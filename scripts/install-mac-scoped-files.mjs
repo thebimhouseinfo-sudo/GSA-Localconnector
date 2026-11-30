@@ -400,7 +400,7 @@ export async function applyMacScopedFiles(identityRoot,evidence){
   const staged=await stageMacScopedFiles(identityRoot);requireMacFileEvidence(evidence,staged.build);
   const current=await loadTrustedRegistry(identityRoot);if(!isDeepStrictEqual(snapshot(current),staged.selected))fail('Selected grants changed before publication');await assertMacFileInstallationSeparated(current,staged.stage);
   const installation=path.join(identityRoot,'scoped-files');try{await fs.lstat(installation);await assertMacFileInstallationSeparated(current,installation);}catch(e){if(e.code!=='ENOENT')throw e;}
-  const key=await fs.readFile(path.join(staged.stage,'proof-key')),body=JSON.stringify({format:'gsa-scoped-files-v2',hostRelease:os.release(),arch:process.arch,grants:staged.grants,build:staged.build,evidence});await fs.writeFile(path.join(staged.stage,'install.json'),JSON.stringify({body,hmac:createHmac('sha256',key).update(body).digest('hex')}),{mode:0o600});
+  const key=await fs.readFile(path.join(staged.stage,'proof-key')),body=JSON.stringify({format:'gsa-scoped-files-v2',hostRelease:os.release(),arch:process.arch,runtimeGrants:1,grants:staged.grants,build:staged.build,evidence});await fs.writeFile(path.join(staged.stage,'install.json'),JSON.stringify({body,hmac:createHmac('sha256',key).update(body).digest('hex')}),{mode:0o600});
   if(!isDeepStrictEqual(snapshot(await loadTrustedRegistry(identityRoot)),staged.selected))fail('Selected grants changed at publication');await assertLegacyBaseSafe(identityRoot);assertFence();
   const identity=async p=>{const s=await fs.lstat(p,{bigint:true});if(!s.isDirectory()||s.isSymbolicLink())fail('Unsafe publication directory');return {device:String(s.dev),inode:String(s.ino)};};
   const stageIdentity=await identity(staged.stage);let oldIdentity=null;try{oldIdentity=await identity(installation);}catch(e){if(e.code!=='ENOENT')throw e;}
@@ -486,7 +486,7 @@ export async function rebindMacScopedBase(identityRoot=identityDirectory()){
   }
   requireMacFileEvidence(proof.evidence,proof.build);
   const key=randomBytes(32),body=JSON.stringify({format:'gsa-scoped-files-v2',hostRelease:os.release(),arch:process.arch,
-   grants:bindings,build:proof.build,evidence:proof.evidence});
+   runtimeGrants:1,grants:bindings,build:proof.build,evidence:proof.evidence});
   await fs.writeFile(path.join(stage,'proof-key'),key,{mode:0o600,flag:'wx'});
   await fs.writeFile(path.join(stage,'install.json'),JSON.stringify({body,hmac:createHmac('sha256',key).update(body).digest('hex')}),{mode:0o600,flag:'wx'});
   await syncRecoveryStage(stage,assertFence);
@@ -534,8 +534,11 @@ export async function applyMacScopedRecovery(identityRoot,archiveRoot,recoveryRo
    if(grant.role==='workspace'){const root=roots.find(item=>item.id===grant.id);if(!root)fail('Missing recovery root');binding.recovery=await buildMacRecoveryBundle(stage,grant,root.root,archive.recoveryRelease,archive.qualification);if(!isDeepStrictEqual(binding.recovery.rootIdentity,root.rootIdentity))fail('Recovery root changed');}
    bindings.push(binding);
   }
-  const released=await fs.lstat(release,{bigint:true});if(released.dev!==releasePin.dev||released.ino!==releasePin.ino||released.nlink!==1n)fail('Staged BASE release changed');await fs.unlink(release);
-  const key=randomBytes(32),body=JSON.stringify({format:'gsa-scoped-files-v2',hostRelease:os.release(),arch:process.arch,grants:bindings,build:archive.baseBuild,evidence:archive.baseEvidence,recoveryQualification:archive.report.toString('utf8'),recoveryBuild:archive.productionBuild});
+  const released=await fs.lstat(release,{bigint:true});if(released.dev!==releasePin.dev||released.ino!==releasePin.ino||released.nlink!==1n)fail('Staged BASE release changed');
+ // Retain only the exact qualified release inputs for future root-specific signing.
+ await fs.rename(release,path.join(stage,'release-broker'));
+ await fs.writeFile(path.join(stage,'release-recovery-broker'),archive.recoveryRelease,{mode:0o500,flag:'wx'});
+  const key=randomBytes(32),body=JSON.stringify({format:'gsa-scoped-files-v2',hostRelease:os.release(),arch:process.arch,runtimeGrants:1,grants:bindings,build:archive.baseBuild,evidence:archive.baseEvidence,recoveryQualification:archive.report.toString('utf8'),recoveryBuild:archive.productionBuild});
   const envelope=Buffer.from(JSON.stringify({body,hmac:createHmac('sha256',key).update(body).digest('hex')}));
   await fs.writeFile(path.join(stage,'proof-key'),key,{mode:0o600,flag:'wx'});await fs.writeFile(path.join(stage,'install.json'),envelope,{mode:0o600,flag:'wx'});
   const verifyCandidate=async()=>{
@@ -545,6 +548,8 @@ export async function applyMacScopedRecovery(identityRoot,archiveRoot,recoveryRo
      const bytes=await readExactBounded(fd,Number(before.size)),after=await fd.stat({bigint:true}),named=await fs.lstat(file,{bigint:true});if(before.dev!==after.dev||before.ino!==after.ino||before.size!==after.size||before.mtimeNs!==after.mtimeNs||before.ctimeNs!==after.ctimeNs||after.dev!==named.dev||after.ino!==named.ino||after.mtimeNs!==named.mtimeNs||after.ctimeNs!==named.ctimeNs||named.nlink!==1n)fail('Candidate artifact changed');observed.push({file,stat:after});return bytes;
     }finally{await fd.close();}};
    const candidateKey=await read(path.join(stage,'proof-key'),32);if(candidateKey.length!==key.length||!timingSafeEqual(candidateKey,key)||!isDeepStrictEqual(await read(path.join(stage,'install.json'),1024*1024),envelope))fail('Candidate proof changed');
+   if(sha(await read(path.join(stage,'release-broker'),16*1024*1024))!==archive.baseBuild.release_sha256||
+      sha(await read(path.join(stage,'release-recovery-broker'),16*1024*1024))!==archive.qualification.release_sha256)fail('Retained qualified release changed');
    for(const binding of bindings){for(const [name,hash] of Object.entries(binding.artifacts))if(sha(await read(path.join(stage,binding.id,'Broker.app',name),16*1024*1024))!==hash)fail('Candidate BASE artifact changed');
     if(binding.recovery)for(const [name,hash] of Object.entries(binding.recovery.artifacts))if(sha(await read(path.join(stage,binding.id,'RecoveryBroker.app',name),16*1024*1024))!==hash)fail('Candidate recovery artifact changed');}
    for(const item of observed){const current=await fs.lstat(item.file,{bigint:true}),p=item.stat;if(current.dev!==p.dev||current.ino!==p.ino||current.size!==p.size||current.mtimeNs!==p.mtimeNs||current.ctimeNs!==p.ctimeNs||current.nlink!==1n||current.uid!==BigInt(process.getuid())||(current.mode&0o077n)!==0n)fail('Candidate artifact changed');}

@@ -141,6 +141,8 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
  requireMacFileBuild(proof.build);
  if(proof.build.hostRelease!==proof.hostRelease||proof.build.arch!==proof.arch)blocked("Invalid release host binding");
  if(!candidate)requireMacFileEvidence(proof.evidence,proof.build);
+ const runtimeEnabled=proof.runtimeGrants===1;
+ if(!runtimeEnabled&&proof.grants.length!==registry.list().length)blocked("Scoped file grant set changed");
  // Authenticate the original installation and immutable release, but authorize
  // each root independently. Descendants are resolved by the native broker.
  const roleOf=(grant:WorkspaceGrant)=>grant.role??(grant.permissions.includes("write")?"workspace":"reference");
@@ -150,8 +152,20 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
  };
  const originalBindings=new Map<string,Bound>(),bindings=new Map<string,Bound>(),bindingDirectories=new Map<string,string>();
  for(const b of proof.grants as Bound[]){validateBound(b);if(originalBindings.has(b.id))blocked("Invalid duplicate grant binding");originalBindings.set(b.id,b);}
+ // Historical recovery storage is private even when its workspace is revoked.
+ // Enrolling a new root must not expose retained recovery captures.
+ const protectRecoveryRoots=async()=>{
+  for(const b of proof.grants){
+   if(!b.recovery)continue;
+   if(typeof b.recovery.root!=="string"||!b.recovery.rootIdentity)blocked("Invalid protected recovery root");
+   await assertMacFileInstallationSeparated(registry,b.recovery.root);
+   const st=await fs.lstat(b.recovery.root,{bigint:true});
+   if(String(st.dev)!==b.recovery.rootIdentity.device||String(st.ino)!==b.recovery.rootIdentity.inode)blocked("Protected recovery root changed");
+  }
+ };
+ if(runtimeEnabled)await protectRecoveryRoots();
  const runtimeRoot=path.join(installationRoot,".runtime-grants-v1");
- const selectedForProvision=new Set(options.provisionRuntimeGrants??[]);
+ const selectedForProvision=new Set(runtimeEnabled?options.provisionRuntimeGrants??[]:[]);
  const runtimeDirectory=(grant:WorkspaceGrant)=>path.join(runtimeRoot,sha(JSON.stringify([grant.id,grant.canonicalRoot,grant.rootIdentity.device,grant.rootIdentity.inode,grant.revision,roleOf(grant),[...grant.permissions].sort()])));
  const exists=async(p:string)=>{try{await fs.lstat(p);return true;}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return false;throw error;}};
  const grantSyncRequired=():never=>{throw Object.assign(Error("Signed runtime workspace grant is not ready; inspect or explicitly rebind the workspace"),{code:"FILE_GRANT_SYNC_REQUIRED"});};
@@ -168,11 +182,13 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
   return bound;
  }
  async function provisionRuntimeBinding(grant:WorkspaceGrant,final:string):Promise<void>{
-  if(options.ownerLockFD!==3||!options.authorize||!selectedForProvision.has(grant.id))grantSyncRequired();
+  if(!runtimeEnabled||options.ownerLockFD!==3||!options.authorize||!selectedForProvision.has(grant.id))grantSyncRequired();
   const authorize=options.authorize!;
   const permission=grant.permissions.includes("write")?"write":"read";
   const selected=await assertMacFileInstallationSeparated(registry,installationRoot);
   await verifyMacOwner(path.dirname(installationRoot));
+  await assertMacFileInstallationSeparated(registry,path.dirname(installationRoot));
+  await protectRecoveryRoots();
   await authorize(grant.id,permission);
   if(!isDeepStrictEqual(registry.get(grant.id),grant)||!isDeepStrictEqual(registry.list(),selected))grantSyncRequired();
   const release=await protectedRead(path.join(installationRoot,"release-broker"),16*1024*1024);
@@ -209,6 +225,8 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
    for(const file of [binary,infoFile,entitlementFile,path.join(signature,"CodeResources"),record,signature,macos,contents,app,stage])await sync(file);
    await verifyMacOwner(path.dirname(installationRoot));
    const checked=await assertMacFileInstallationSeparated(registry,installationRoot);
+   await assertMacFileInstallationSeparated(registry,path.dirname(installationRoot));
+   await protectRecoveryRoots();
    await authorize(grant.id,permission);
    if(!isDeepStrictEqual(checked,selected)||!isDeepStrictEqual(registry.list(),selected)||!isDeepStrictEqual(registry.get(grant.id),grant)||await exists(final))grantSyncRequired();
    // Only complete, verified stages can become an independently loadable grant.
@@ -234,6 +252,7 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
   await validateBundle(app,bound,infoBytes!);
   await beforeExecute?.();
   const selected=await assertMacFileInstallationSeparated(registry,installationRoot);
+  if(runtimeEnabled)await protectRecoveryRoots();
   await options.authorize?.(ref.workspace_id,operation==="read"?"read":"write");
   requirePinned(grant,operation==="read"?"read":"write");
   if(!isDeepStrictEqual(registry.list(),selected))blocked("Scoped file roots changed before dispatch");
@@ -289,6 +308,8 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
    bindings.set(grant.id,original);bindingDirectories.set(grant.id,dir);
    continue;
   }
+  // Same revision with conflicting identity/role is corruption, not a new grant.
+  if(!runtimeEnabled||original?.revision===grant.revision)blocked("Scoped file grant changed; reinstall required");
   try{
    const dir=runtimeDirectory(grant);
    if(await exists(runtimeRoot))await protectedDirectory(runtimeRoot);

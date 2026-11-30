@@ -42,7 +42,7 @@ async function fixture(t:any,options:FixtureOptions={}){
   const artifacts:Record<string,string>={};for(const name of artifactNames)artifacts[name]=digest(await fs.readFile(path.join(bundle,name)));
   bound.push({id:grant.id,root:grant.canonicalRoot,rootIdentity:grant.rootIdentity,revision:grant.revision,role,artifacts,code_sha256:'0'.repeat(64),presign_sha256:'0'.repeat(64)});
  }
- const proof={format:"gsa-scoped-files-v2",build:fixtureBuild(),evidence:null,hostRelease:os.release(),arch:process.arch,grants:bound,checks:["native-read","create-exclusive","mkdir","copy-exclusive","symlink-denied","hardlink-denied","traversal-denied","read-cap","hash-conflict","root-identity","ancestor-relocation"]};
+ const proof={format:"gsa-scoped-files-v2",runtimeGrants:1,build:fixtureBuild(),evidence:null,hostRelease:os.release(),arch:process.arch,grants:bound,checks:["native-read","create-exclusive","mkdir","copy-exclusive","symlink-denied","hardlink-denied","traversal-denied","read-cap","hash-conflict","root-identity","ancestor-relocation"]};
  const body=JSON.stringify(proof),envelope={body,hmac:createHmac("sha256",key).update(body).digest("hex")};
  await fs.writeFile(path.join(installation,"install.json"),JSON.stringify(envelope),{mode:0o600});
  t.after(()=>fs.rm(temp,{recursive:true,force:true}));
