@@ -134,11 +134,20 @@ test("copyExclusive rejects source root replacement observed after reading",{ski
  assert.deepEqual(await fs.readFile(path.join(moved,"source.txt")),bytes);
 });
 
-test("loader rejects a selected grant whose root or revision differs from the signed proof",{skip:process.platform!=="darwin"?"macOS-only adapter":false},async t=>{
- let reference="";
- await assert.rejects(fixture(t,{beforeLoad:async(registry,roots)=>{
-  reference=roots.reference;await registry.enrollRolesTrusted([{id:"reference",root:reference,role:"workspace"}]);
- }}),(error:any)=>error.code==="SECURITY_BLOCKED"&&/grant changed/i.test(error.message));
+test("changed grant is pending without disabling independently signed roots",{skip:process.platform!=="darwin"?"macOS-only adapter":false},async t=>{
+ const {io,workspace,reference,registry}=await fixture(t,{beforeLoad:async(registry,roots)=>{
+  await registry.enrollRolesTrusted([{id:"reference",root:roots.reference,role:"workspace"}]);
+ }});
+ assert.equal(io.workspaceBindingState?.("workspace"),"CURRENT");
+ assert.equal(io.workspaceBindingState?.("reference"),"PENDING_RUNTIME_GRANT");
+ await assert.rejects(io.makeDirectory({workspace_id:"reference",path:"blocked"}),(error:any)=>error.code==="FILE_GRANT_SYNC_REQUIRED");
+ assert.equal(await fs.stat(path.join(reference,"blocked")).then(()=>true,()=>false),false);
+ await io.makeDirectory({workspace_id:"workspace",path:"new"});
+ await io.makeDirectory({workspace_id:"workspace",path:"new/nested"});
+ await io.createExclusive({workspace_id:"workspace",path:"new/nested/file.txt"},Buffer.from("inherited"));
+ assert.equal(await fs.readFile(path.join(workspace,"new/nested/file.txt"),"utf8"),"inherited");
+ registry.revoke("workspace");
+ await assert.rejects(io.makeDirectory({workspace_id:"workspace",path:"revoked"}),(error:any)=>error.code==="WORKSPACE_NOT_FOUND");
 });
 
 test("copyExclusive reports unknown destination outcomes and leaves partial output for inspection",{skip:process.platform!=="darwin"?"macOS-only adapter":false},async t=>{

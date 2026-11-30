@@ -357,7 +357,7 @@ test("workspace binding reports post-reload signed grant mismatch without advert
  const registry=new WorkspaceRegistry(),store=new ControlLeaseStore(path.join(root,"control"));
  let reason:string|undefined;
  const invoke=createReadOnlyTools(registry,null,null,null,null,null,null,null,null,null,store,{
-  grantDirectory:identity,
+  identityRoot:identity,grantDirectory:identity,
   fileBackendState:()=>({files:null,fileBlockedReason:reason}),
   onScopeChanged:async kind=>{if(kind==="bind")reason="Scoped file grant set changed";}
  });

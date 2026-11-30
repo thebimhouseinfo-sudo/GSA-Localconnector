@@ -15,6 +15,8 @@ export interface MutationReceipt {
 export interface NativeScopedFiles {
  /** Optional MCP mutation subset. Omission retains the complete legacy contract. */
  readonly supportedOperations?:readonly NativeFileOperation[];
+ /** Advisory native root binding, never a substitute for per-operation authorization. */
+ readonly workspaceBindingState?:(workspaceId:string)=>"CURRENT"|"PENDING_RUNTIME_GRANT";
  /** Optional native durable-mutation path. The adapter persists the bound intent
   * before effects and returns readback observations, never a boolean receipt.
   * Presence alone does not activate MCP operations or certify containment. */
