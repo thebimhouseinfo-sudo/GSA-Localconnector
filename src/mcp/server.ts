@@ -93,13 +93,37 @@ export function toolDefinitions() {return [...definitions,...plannedTools].map(d
   properties:{...definition.inputSchema.properties,...(controlledToolNames.has(definition.name)?{control_token:{type:"string"}}:{})},
   required:[...("required" in definition.inputSchema?definition.inputSchema.required:[]),...(controlledToolNames.has(definition.name)?["control_token"]:[])]}
  }));}
-export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:NativeScopedFiles|null=null, sandbox:VerifiedNativeSandbox|null=null, ciStore:CiJournalStore|null=null, artifacts:CiArtifactStore|null=null, logs:CiLogStore|null=null, nativeProcesses:VerifiedNativeProcessController|null=null, snapshots:CiSnapshotStore|null=null, sourceCapture:VerifiedWorkspaceSourceCapture|null=null, ciExecutor:VerifiedCiExecutor|null=null, controlStore:ControlLeaseStore|null=null,options:{identityRoot?:string;grantDirectory?:string;fileBlockedReason?:string;directoryCopyBlockedReason?:string;fileBackendState?:()=>{files:NativeScopedFiles|null;fileBlockedReason?:string;directoryCopyBlockedReason?:string};onScopeChanged?:(kind:"bind"|"unbind")=>Promise<void>;processPersistence?:ProcessPersistence;
+export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:NativeScopedFiles|null=null, sandbox:VerifiedNativeSandbox|null=null, ciStore:CiJournalStore|null=null, artifacts:CiArtifactStore|null=null, logs:CiLogStore|null=null, nativeProcesses:VerifiedNativeProcessController|null=null, snapshots:CiSnapshotStore|null=null, sourceCapture:VerifiedWorkspaceSourceCapture|null=null, ciExecutor:VerifiedCiExecutor|null=null, controlStore:ControlLeaseStore|null=null,options:{identityRoot?:string;grantDirectory?:string;fileBlockedReason?:string;directoryCopyBlockedReason?:string;fileBackendState?:()=>{files:NativeScopedFiles|null;fileBlockedReason?:string;directoryCopyBlockedReason?:string};onScopeChanged?:(kind:"bind"|"unbind",boundIds?:readonly string[])=>Promise<void>;processPersistence?:ProcessPersistence;
  downloadImageFile?:(file:unknown,targetRelativePath:string)=>Promise<DownloadedImage>}={}) {
   const allFileOperations:readonly NativeFileOperation[]=["create_file","update_file","edit_file","apply_patch","create_directory","delete_file","copy_file","move_file","copy_directory"];
   const fileBackendState=options.fileBackendState??(()=>({files:nativeFiles,fileBlockedReason:options.fileBlockedReason,directoryCopyBlockedReason:options.directoryCopyBlockedReason}));
   let resolvedGrantDirectory=options.grantDirectory;
   const grantDirectory=()=>resolvedGrantDirectory??(resolvedGrantDirectory=identityDirectory());
   let scopeDesynchronized=false,scopeQueue:Promise<void>=Promise.resolve();
+  // The role permissions describe a durable grant, not native write readiness.
+  // Read the current backend, especially AFTER onScopeChanged reloads it.
+  // These fields are advisory; every operation still performs its own checks.
+  const workspaceFileState=(grant:WorkspaceGrant)=>{
+    if(!grant.permissions.includes("write"))return {file_write_state:"NOT_GRANTED",file_write_backend_available:false};
+    if(scopeDesynchronized)return {file_write_state:"SCOPE_UNKNOWN",file_write_backend_available:false};
+    const backend=fileBackendState();
+    if(backend.fileBlockedReason==="Scoped file grant set changed")return {
+      file_write_state:"REQUIRES_SIGNED_REINSTALL",file_write_backend_available:false,
+      file_write_blocked_reason:backend.fileBlockedReason
+    };
+    if(backend.files?.workspaceBindingState?.(grant.id)==="PENDING_RUNTIME_GRANT")return {
+      file_write_state:"PENDING_RUNTIME_GRANT",file_write_backend_available:false,
+      file_write_blocked_reason:"Signed runtime grant is not ready; inspect or explicitly rebind this workspace"
+    };
+    const available=protectedStateCapability().available&&controlStore!==null&&!!backend.files&&
+      allFileOperations.some(name=>name!=="copy_directory"&&(backend.files!.supportedOperations===undefined||backend.files!.supportedOperations.includes(name)));
+    return {
+      file_write_state:available?"BACKEND_AVAILABLE":"UNAVAILABLE",
+      file_write_backend_available:available,
+      file_recovery_backend_available:available&&!!backend.files?.recoverableMutations&&(backend.files.recoverableMutations.supportsWorkspace?.(grant.id)??true),
+      ...(available?{}:{file_write_blocked_reason:backend.fileBlockedReason??"Verified native write backend and controller required"})
+    };
+  };
   const assertSynchronized=()=>{if(scopeDesynchronized)throw new ConnectorError("RESULT_UNKNOWN","Scope state is uncertain; reload the protected registry in a fresh dispatcher");};
   const authorizeScope=async()=>{assertSynchronized();if(controlStore)await requireCurrentControl();};
   const serializeScope=<T>(operation:()=>Promise<T>):Promise<T>=>{
@@ -173,7 +197,8 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
     try {
       // Hold one backend snapshot throughout this invocation, including awaits.
       const backend=fileBackendState(),nativeFiles=backend.files;
-      const fileOperations:readonly NativeFileOperation[]=Object.freeze(nativeFiles?allFileOperations.filter(name=>name==="copy_directory"?!!nativeFiles.directoryCopies&&nativeFiles.supportedOperations?.includes(name)===true&&protectedStateCapability().available&&controlStore!==null:nativeFiles.supportedOperations===undefined||nativeFiles.supportedOperations.includes(name)):[]);
+      const activeWriteBackend=!!nativeFiles&&(!nativeFiles.workspaceBindingState||registry.list().some(g=>g.permissions.includes("write")&&nativeFiles.workspaceBindingState!(g.id)==="CURRENT"));
+      const fileOperations:readonly NativeFileOperation[]=Object.freeze(nativeFiles&&activeWriteBackend?allFileOperations.filter(name=>name==="copy_directory"?!!nativeFiles.directoryCopies&&nativeFiles.supportedOperations?.includes(name)===true&&protectedStateCapability().available&&controlStore!==null:nativeFiles.supportedOperations===undefined||nativeFiles.supportedOperations.includes(name)):[]);
       const fullFileWrites=allFileOperations.every(name=>fileOperations.includes(name));
       // The batch protocol accepts the original eight operations only.
       const batchFileWrites=allFileOperations.filter(name=>name!=="copy_directory").every(name=>fileOperations.includes(name));
@@ -186,19 +211,20 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
       };
       const fileCapabilities=()=>{
         const grantSetChanged=backend.fileBlockedReason==="Scoped file grant set changed";
+        const runtimePending=!!nativeFiles?.workspaceBindingState&&registry.list().some(g=>nativeFiles.workspaceBindingState!(g.id)==="PENDING_RUNTIME_GRANT");
         // Preserve legacy fileBackendAvailable as the signed native mutation backend,
         // while read APIs use their separate, grant-scoped WorkspaceReadSession.
         const fileReadOperations=["list_directory","get_file_info","fetch_file","fetch_file_bytes","search","glob"];
         return {
           directoryCopyAvailable:directoryAvailable(),directoryInspectAvailable:directoryAvailable(),directoryCopyReadbackAvailable:directoryAvailable(),
           directoryCopyBlockedReason:directoryAvailable()?null:backend.directoryCopyBlockedReason??"Verified directory copy installation and controller required",
-          fileTransactionReadbackAvailable:fileTransactionReadbackAvailable(),fileBackendAvailable:!!nativeFiles,fileOperations,
+          fileTransactionReadbackAvailable:fileTransactionReadbackAvailable(),fileBackendAvailable:activeWriteBackend,fileOperations,
           fileReadAvailable:!scopeDesynchronized&&registry.list().some(grant=>grant.permissions.includes("read")),
           fileReadOperations,
           fileWriteBackendAvailable:protectedStateCapability().available&&controlStore!==null&&fileOperations.some(name=>name!=="copy_directory"),
-          fileGrantSyncRequired:grantSetChanged,
-          fileGrantSyncState:grantSetChanged?"REQUIRES_SIGNED_REINSTALL":nativeFiles?"CURRENT":"UNAVAILABLE",
-          fileGrantSyncAction:grantSetChanged?"STOP_OWNER_AND_APPLY_QUALIFIED_RECOVERY":null,
+          fileGrantSyncRequired:grantSetChanged||runtimePending,
+          fileGrantSyncState:grantSetChanged?"REQUIRES_SIGNED_REINSTALL":runtimePending?"PENDING_RUNTIME_GRANT":nativeFiles?"CURRENT":"UNAVAILABLE",
+          fileGrantSyncAction:grantSetChanged?"STOP_OWNER_AND_APPLY_QUALIFIED_RECOVERY":runtimePending?"INSPECT_OR_REBIND_WORKSPACE":null,
           fileGrantRecovery:grantSetChanged?{
             code:"FILE_GRANT_RECOVERY_REQUIRED",
             state:"REQUIRES_SIGNED_REINSTALL",
@@ -216,21 +242,23 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
       // Only describe recovery to an already-authorized writable workspace;
       // missing or read-only grants retain the original opaque denial.
       const fileMutationDenied=():never=>{
-        if(backend.fileBlockedReason==="Scoped file grant set changed"){
-          let authorized=false;
+        if(backend.fileBlockedReason==="Scoped file grant set changed"||nativeFiles?.workspaceBindingState){
+          let authorized=false,ids:string[]=[];
           try{
             if(["copy_file","move_file","edit_file_as_new_version"].includes(call.name)){
               if(typeof args.source_workspace_id==="string"&&typeof args.destination_workspace_id==="string"){
                 registry.requireGrant(args.source_workspace_id,call.name==="move_file"?"write":"read");
                 registry.requireGrant(args.destination_workspace_id,"write");
-                authorized=true;
+                ids=[args.source_workspace_id,args.destination_workspace_id];authorized=true;
               }
             }else if(typeof args.workspace_id==="string"){
               registry.requireGrant(args.workspace_id,"write");
-              authorized=true;
+              ids=[args.workspace_id];authorized=true;
             }
           }catch{authorized=false;}
-          if(authorized)throw Object.assign(Error("Scoped file grant set changed; qualified signed recovery is required"),{code:"FILE_GRANT_RECOVERY_REQUIRED"});
+          if(authorized&&ids.some(id=>nativeFiles?.workspaceBindingState?.(id)==="PENDING_RUNTIME_GRANT"))
+            throw Object.assign(Error("Signed runtime workspace grant is not ready"),{code:"FILE_GRANT_SYNC_REQUIRED"});
+          if(authorized&&backend.fileBlockedReason==="Scoped file grant set changed")throw Object.assign(Error("Scoped file grant set changed; qualified signed recovery is required"),{code:"FILE_GRANT_RECOVERY_REQUIRED"});
         }
         throw Error("SECURITY_BLOCKED");
       };
@@ -280,7 +308,7 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
            ...processHistory(),restartRecovery:options.processPersistence?.store.health?.().admission_blocked?"degraded-process-journal":"blocked"};}break;
         case "list_workspaces":
           if(Object.keys(args).length) throw Error("INVALID_ARGUMENTS");
-          result=registry.list().map(g=>({workspace_id:g.id,role:g.role??null,permissions:g.permissions,revision:g.revision}));break;
+          result=registry.list().map(g=>({workspace_id:g.id,role:g.role??null,permissions:g.permissions,revision:g.revision,...workspaceFileState(g)}));break;
         case "inspect_workspace_recovery":
           requireProtectedState();
           if(Object.keys(args).length)throw Error("INVALID_ARGUMENTS");
@@ -291,7 +319,7 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
         case "get_workspace":
           if(typeof args.workspace_id!=="string"||Object.keys(args).length!==1) throw Error("INVALID_ARGUMENTS");
           {const g=registry.get(args.workspace_id);if(!g) throw Error("WORKSPACE_NOT_FOUND");
-          result={workspace_id:g.id,role:g.role??null,permissions:g.permissions,revision:g.revision};}break;
+          result={workspace_id:g.id,role:g.role??null,permissions:g.permissions,revision:g.revision,...workspaceFileState(g)};}break;
         case "bind_workspaces":
           requireProtectedState();
           if(args.inspect_recovery===true&&Object.keys(args).length===1){
@@ -354,8 +382,8 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
                }
                admission.set(item.id,resumed);
              }
-             await options.onScopeChanged?.("bind");
-             return bound.map(item=>({workspace_id:item.id,root:item.root,role:item.grant.role??null,permissions:item.grant.permissions,revision:item.grant.revision,
+             await options.onScopeChanged?.("bind",bound.map(item=>item.id));
+             return bound.map(item=>({workspace_id:item.id,root:item.root,role:item.grant.role??null,permissions:item.grant.permissions,revision:item.grant.revision,...workspaceFileState(item.grant),
                ...(retiredProcesses.length?{retired_stale_processes:retiredProcesses}:{ }),
                ...(admission.get(item.id)===false?{managed_processes:{state:"UNKNOWN",reason:"Process admission remains fenced: previous managed work is not confirmed stopped"}}:{})}));
            });
@@ -677,6 +705,9 @@ export function createReadOnlyTools(registry: WorkspaceRegistry, nativeFiles:Nat
         (e as {host_suffix?:unknown}).host_suffix:undefined;
       return {isError:true,content:[{type:"text",text:JSON.stringify({ok:false,code,
         ...(typeof hostSuffix==="string"&&/^[a-z0-9-]{1,63}\.[a-z0-9-]{2,63}$/.test(hostSuffix)?{host_suffix:hostSuffix}:{}),
+        ...(code==="FILE_GRANT_SYNC_REQUIRED"?{
+          operation:call.name,backend_state:"PENDING_RUNTIME_GRANT",required_action:"INSPECT_OR_REBIND_WORKSPACE",retryable_before_recovery:false
+        }:{}),
         ...(code==="FILE_GRANT_RECOVERY_REQUIRED"?{
           operation:call.name,
           backend_state:"REQUIRES_SIGNED_REINSTALL",

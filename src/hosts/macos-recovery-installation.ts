@@ -12,6 +12,7 @@ import {validateWorkspaceRelative} from "../core/workspace-path.js";
 import {assertFileTransactionId} from "../core/file-transactions.js";
 import {requireMacFileBuild,requireMacFileEvidence} from "./macos-file-evidence.js";
 import {requireMacRecoveryQualification} from "./macos-recovery-evidence.js";
+import {runtimeGrantDirectory} from "./macos-runtime-grant.js";
 export interface RecoveryInstallationIO {
  readonly ownerLockFD?:3;
  readonly authorize:(workspaceId:string)=>Promise<void>;
@@ -26,7 +27,7 @@ const BASE_ARTIFACTS=["Contents/MacOS/broker","Contents/Info.plist","Contents/_C
 function fail():never {throw Object.assign(Error("Unsafe or stale recovery installation"),{code:"SECURITY_BLOCKED"});}
 const sha=(bytes:Uint8Array)=>createHash("sha256").update(bytes).digest("hex");
 type Identity={device:string;inode:string};
-type Binding={id:string;root:string;rootIdentity:Identity;revision:number;recovery:{root:string;rootIdentity:Identity;artifacts:Record<string,string>;code_sha256:string}};
+type Binding={id:string;root:string;rootIdentity:Identity;revision:number;directory:string;recovery:{root:string;rootIdentity:Identity;artifacts:Record<string,string>;code_sha256:string}};
 function identity(value:unknown):Identity{
  if(!value||typeof value!=="object"||Array.isArray(value))fail();const v=value as Record<string,unknown>;
  if(Object.keys(v).length!==2||!["device","inode"].every(k=>typeof v[k]==="string"&&/^\d{1,32}$/.test(v[k] as string)))fail();return {device:v.device as string,inode:v.inode as string};
@@ -65,6 +66,8 @@ export async function loadCheckedMacRecoveryInstallation(registry:WorkspaceRegis
  await ancestry(installationRoot,true);await protectedDirectory(installationRoot);
  const journal=path.join(installationRoot,"file-transactions");
  let initialBodyHash:string|undefined;
+ let retainedRoots:readonly {root:string;rootIdentity:Identity}[]=[];
+ let runtimeMode=false;
  async function manifest():Promise<Map<string,Binding>>{
   requireInstalledGrants();
   await ancestry(installationRoot,true);await protectedDirectory(installationRoot);
@@ -72,7 +75,7 @@ export async function loadCheckedMacRecoveryInstallation(registry:WorkspaceRegis
   const envelope=JSON.parse((await protectedRead(path.join(installationRoot,"install.json"),1024*1024)).toString());
   if(typeof envelope.body!=="string"||typeof envelope.hmac!=="string"||!/^[a-f0-9]{64}$/.test(envelope.hmac)||!timingSafeEqual(createHmac("sha256",key).update(envelope.body).digest(),Buffer.from(envelope.hmac,"hex")))fail();
   const proof=JSON.parse(envelope.body);
-  if(proof.format!=="gsa-scoped-files-v2"||proof.hostRelease!==os.release()||proof.arch!==process.arch||!Array.isArray(proof.grants)||proof.grants.length!==installedGrants.length)fail();
+  if(proof.format!=="gsa-scoped-files-v2"||proof.hostRelease!==os.release()||proof.arch!==process.arch||!Array.isArray(proof.grants)||(proof.runtimeGrants!==1&&proof.grants.length!==installedGrants.length))fail();
   // BASE and recovery qualification are separate, immutable evidence inputs.
   // Neither bypasses the checked installation or the outer activation hold.
   requireMacFileBuild(proof.build);
@@ -83,16 +86,47 @@ export async function loadCheckedMacRecoveryInstallation(registry:WorkspaceRegis
   if(qualified.host_release!==proof.hostRelease||qualified.arch!==proof.arch)fail();
   const bodyHash=sha(Buffer.from(envelope.body));
   if(initialBodyHash!==undefined&&bodyHash!==initialBodyHash)fail();
+  const runtimeEnabled=proof.runtimeGrants===1;
+  runtimeMode=runtimeEnabled;
   const bindings=new Map<string,Binding>(),seen=new Set<string>();
+  const records:{b:any;directory:string;historical:boolean}[]=[];
+  const historicalRoots:{root:string;rootIdentity:Identity}[]=[];
   for(const b of proof.grants){
-   if(!b||typeof b.id!=="string"||!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(b.id)||seen.has(b.id)||typeof b.root!=="string"||!Number.isSafeInteger(b.revision)||b.revision<1)fail();
+   if(!b||typeof b.id!=="string"||!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(b.id)||seen.has(b.id)||!Number.isSafeInteger(b.revision)||b.revision<1)fail();
    seen.add(b.id);
+   const grant=installedGrants.find(g=>g.id===b.id),historical=runtimeEnabled&&(!grant||b.revision!==grant.revision);
+   if(runtimeEnabled&&b.recovery){
+    if(typeof b.recovery.root!=="string")fail();
+    historicalRoots.push({root:b.recovery.root,rootIdentity:identity(b.recovery.rootIdentity)});
+   }
+   records.push({b,directory:path.join(installationRoot,b.id),historical});
+  }
+  if(runtimeEnabled){
+   for(const grant of installedGrants){
+    if(proof.grants.some((b:any)=>b.id===grant.id&&b.revision===grant.revision))continue;
+    const directory=runtimeGrantDirectory(installationRoot,grant),runtimeRoot=path.dirname(directory);
+    try{await fs.lstat(directory);}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")continue;throw error;}
+    await protectedDirectory(runtimeRoot);await protectedDirectory(directory);
+    const record=JSON.parse((await protectedRead(path.join(directory,"binding.json"),65536)).toString());
+    if(typeof record.body!=="string"||typeof record.hmac!=="string"||!/^[a-f0-9]{64}$/.test(record.hmac)||!timingSafeEqual(createHmac("sha256",key).update(record.body).digest(),Buffer.from(record.hmac,"hex")))fail();
+    const value=JSON.parse(record.body);
+    if(value.format!=="gsa-runtime-root-v1"||value.release_sha256!==proof.build.release_sha256||value.code_sha256!==proof.build.code_sha256||value.binding?.id!==grant.id||value.binding?.revision!==grant.revision)fail();
+    records.push({b:value.binding,directory,historical:false});
+   }
+  }
+  seen.clear();
+  for(const {b,directory,historical} of records){
+   if(!b||typeof b.id!=="string"||!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(b.id)||typeof b.root!=="string"||!Number.isSafeInteger(b.revision)||b.revision<1)fail();
    const grant=installedGrants.find(g=>g.id===b.id),rootIdentity=identity(b.rootIdentity);
-   if(!grant||!["workspace","reference"].includes(b.role)||b.role!==(grant.role??(grant.permissions.includes("write")?"workspace":"reference"))||b.root!==grant.canonicalRoot||b.revision!==grant.revision||!isDeepStrictEqual(rootIdentity,grant.rootIdentity)||b.presign_sha256!==proof.build.release_sha256||b.code_sha256!==proof.build.code_sha256)fail();
+   if(!["workspace","reference"].includes(b.role)||b.presign_sha256!==proof.build.release_sha256||b.code_sha256!==proof.build.code_sha256)fail();
+   if(!historical){
+    if(seen.has(b.id)||!grant||b.role!==(grant.role??(grant.permissions.includes("write")?"workspace":"reference"))||b.root!==grant.canonicalRoot||b.revision!==grant.revision||!isDeepStrictEqual(rootIdentity,grant.rootIdentity))fail();
+    seen.add(b.id);
+   }
    if(!b.artifacts||typeof b.artifacts!=="object"||Array.isArray(b.artifacts)||Object.keys(b.artifacts).length!==BASE_ARTIFACTS.length)fail();
    for(const name of BASE_ARTIFACTS)if(typeof b.artifacts[name]!=="string"||!/^[a-f0-9]{64}$/.test(b.artifacts[name]))fail();
-   const baseApp=path.join(installationRoot,b.id,"Broker.app");
-   for(const dir of [path.join(installationRoot,b.id),baseApp,path.join(baseApp,"Contents"),path.join(baseApp,"Contents/MacOS"),path.join(baseApp,"Contents/_CodeSignature")])await protectedDirectory(dir);
+   const baseApp=path.join(directory,"Broker.app");
+   for(const dir of [directory,baseApp,path.join(baseApp,"Contents"),path.join(baseApp,"Contents/MacOS"),path.join(baseApp,"Contents/_CodeSignature")])await protectedDirectory(dir);
    for(const name of BASE_ARTIFACTS)if(sha(await protectedRead(path.join(baseApp,name),16*1024*1024))!==b.artifacts[name])fail();
    // Read-only reference bindings need no recovery broker. Selected working
    // roots are checked below; missing recovery metadata cannot confer support.
@@ -101,9 +135,12 @@ export async function loadCheckedMacRecoveryInstallation(registry:WorkspaceRegis
    const r=b.recovery;
    if(!r||typeof r!=="object"||Array.isArray(r)||Object.keys(r).length!==4||!Object.keys(r).every(k=>["root","rootIdentity","artifacts","code_sha256"].includes(k))||r.code_sha256!==qualified.code_sha256||typeof r.root!=="string"||!r.artifacts||typeof r.artifacts!=="object"||Array.isArray(r.artifacts)||Object.keys(r.artifacts).length!==ARTIFACTS.length)fail();
    for(const name of ARTIFACTS)if(typeof r.artifacts[name]!=="string"||!/^[a-f0-9]{64}$/.test(r.artifacts[name]))fail();
-   bindings.set(b.id,{id:b.id,root:b.root,rootIdentity:identity(b.rootIdentity),revision:b.revision,recovery:{root:r.root,rootIdentity:identity(r.rootIdentity),artifacts:{...r.artifacts},code_sha256:r.code_sha256}});
+   if(historical)continue;
+   bindings.set(b.id,{id:b.id,root:b.root,rootIdentity:identity(b.rootIdentity),revision:b.revision,directory,recovery:{root:r.root,rootIdentity:identity(r.rootIdentity),artifacts:{...r.artifacts},code_sha256:r.code_sha256}});
   }
   requireInstalledGrants();
+  if(initialBodyHash!==undefined&&!isDeepStrictEqual(retainedRoots,historicalRoots))fail();
+  retainedRoots=historicalRoots;
   initialBodyHash??=bodyHash;
   return bindings;
  }
@@ -115,9 +152,9 @@ export async function loadCheckedMacRecoveryInstallation(registry:WorkspaceRegis
   // is already checked; if it exists, validate its actual identity/ancestry too.
   try{await fs.lstat(journal);protectedChains.push(await ancestry(journal,true));}
   catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;}
-  for(const binding of bindings.values()){
-   const chain=await ancestry(binding.recovery.root,true);
-   if(!isDeepStrictEqual(chain.at(-1),binding.recovery.rootIdentity))fail();
+  for(const root of [...retainedRoots,...[...bindings.values()].map(binding=>binding.recovery)]){
+   const chain=await ancestry(root.root,true);
+   if(!isDeepStrictEqual(chain.at(-1),root.rootIdentity))fail();
    protectedChains.push(chain);
   }
   for(const grant of selected){
@@ -144,8 +181,8 @@ export async function loadCheckedMacRecoveryInstallation(registry:WorkspaceRegis
   if(grant.role==="reference"||grant.canonicalRoot!==bound.root||grant.revision!==bound.revision||!isDeepStrictEqual(grant.rootIdentity,bound.rootIdentity))fail();
   const work=await ancestry(bound.root),recovery=await ancestry(bound.recovery.root,true),w=work.at(-1)!,r=recovery.at(-1)!;
   if(!isDeepStrictEqual(w,bound.rootIdentity)||!isDeepStrictEqual(r,bound.recovery.rootIdentity)||w.device!==r.device||work.some(v=>isDeepStrictEqual(v,r))||recovery.some(v=>isDeepStrictEqual(v,w)))fail();
-  const app=path.join(installationRoot,id,"RecoveryBroker.app"),binary=path.join(app,"Contents/MacOS/recovery-broker");
-  for(const dir of [path.join(installationRoot,id),app,path.join(app,"Contents"),path.join(app,"Contents/MacOS"),path.join(app,"Contents/_CodeSignature")])await protectedDirectory(dir);
+  const app=path.join(bound.directory,"RecoveryBroker.app"),binary=path.join(app,"Contents/MacOS/recovery-broker");
+  for(const dir of [bound.directory,app,path.join(app,"Contents"),path.join(app,"Contents/MacOS"),path.join(app,"Contents/_CodeSignature")])await protectedDirectory(dir);
   let infoBytes:Buffer|undefined;
   for(const name of ARTIFACTS){const bytes=await protectedRead(path.join(app,name),16*1024*1024);if(sha(bytes)!==bound.recovery.artifacts[name])fail();if(name==="Contents/Info.plist")infoBytes=bytes;}
   await command("/usr/bin/codesign",["--verify","--strict",app],"",65536);
@@ -159,16 +196,20 @@ export async function loadCheckedMacRecoveryInstallation(registry:WorkspaceRegis
   if(await normalizedCodeSha256(binary)!==bound.recovery.code_sha256)fail();
   // Signing/plist/code commands await other processes. Do not let an enrollment or
   // HMAC-valid installation rewrite during those waits reach the broker.
-  await manifest();await protectSelectedRoots(initial);
+  const latest=await manifest();if(!isDeepStrictEqual(latest.get(id),bound))fail();await protectSelectedRoots(initial);
   return {binding:bound,app,binary};
  }
  const selected=registry.list().filter(g=>g.permissions.includes("write"));if(!selected.length)fail();
- for(const grant of selected)await checked(grant.id);
- return createMacFileRecovery({registry,store:new FileTransactionStore(journal),authorize,invoke:async(ref,request)=>{
+ // A new root on another volume may have BASE access without a qualified
+ // recovery capture root. Preserve recovery for the other verified roots.
+ if(!initial.size)fail();
+ for(const grant of selected){if(initial.has(grant.id))await checked(grant.id);else if(!runtimeMode)fail();}
+ const supportsWorkspace=(id:string)=>{const g=registry.get(id),b=initial.get(id);return !!g&&!!b&&g.permissions.includes("write")&&g.revision===b.revision&&g.canonicalRoot===b.root&&isDeepStrictEqual(g.rootIdentity,b.rootIdentity);};
+ const adapter=createMacFileRecovery({registry,store:new FileTransactionStore(journal),authorize:async(id)=>{if(!supportsWorkspace(id))fail();await authorize(id);if(!supportsWorkspace(id))fail();},invoke:async(ref,request)=>{
   const pinned=Object.freeze({workspace_id:ref.workspace_id,path:ref.path});validateWorkspaceRelative(pinned.path);
   const known=initial.get(pinned.workspace_id);if(!known)fail();const q=requestSnapshot(request,pinned,known.revision);
   const target=await checked(pinned.workspace_id);
-  await manifest();
+  const latest=await manifest();if(!isDeepStrictEqual(latest.get(pinned.workspace_id),target.binding))fail();
   await protectSelectedRoots(initial);
   // Recheck durable controller/grant authority after all signing and protected
   // filesystem reads, then synchronously fence the complete installed grant set.
@@ -178,4 +219,5 @@ export async function loadCheckedMacRecoveryInstallation(registry:WorkspaceRegis
   requireInstalledGrants();
   return JSON.parse((await command(target.binary,[],JSON.stringify(q),32768,3)).toString());
  }});
+ return {...adapter,supportsWorkspace};
 }

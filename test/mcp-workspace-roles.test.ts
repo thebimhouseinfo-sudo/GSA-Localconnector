@@ -351,3 +351,35 @@ test("queued binding rechecks released controller, leaves no publication, then a
  const next=await controls.acquire(),recovered=await call(invoke,"bind_workspaces",{roots:[{path:work,role:"workspace"}],control_token:next.control_token});
  assert.equal(recovered.ok,true);await controls.release(next.control_token);
 }));
+
+test("workspace binding reports post-reload signed grant mismatch without advertising write availability",async()=>isolated(async root=>{
+ const identity=path.join(root,"identity"),work=await dir(root,"work"),reference=await dir(root,"reference");
+ const registry=new WorkspaceRegistry(),store=new ControlLeaseStore(path.join(root,"control"));
+ let reason:string|undefined;
+ const invoke=createReadOnlyTools(registry,null,null,null,null,null,null,null,null,null,store,{
+  identityRoot:identity,grantDirectory:identity,
+  fileBackendState:()=>({files:null,fileBlockedReason:reason}),
+  onScopeChanged:async kind=>{if(kind==="bind")reason="Scoped file grant set changed";}
+ });
+ const lease=await store.acquire();
+ try{
+  const bound=await call(invoke,"bind_workspaces",{roots:[{path:work,role:"workspace"},{path:reference,role:"reference"}],control_token:lease.control_token});
+  assert.equal(bound.ok,true);
+  const [w,ref]=bound.result;
+  assert.deepEqual(w.permissions,["read","write","execute"]);
+  assert.equal(w.file_write_state,"REQUIRES_SIGNED_REINSTALL");
+  assert.equal(w.file_write_backend_available,false);
+  assert.equal(ref.file_write_state,"NOT_GRANTED");
+  assert.equal(ref.file_write_backend_available,false);
+  const listed=await call(invoke,"list_workspaces");
+  assert.equal(listed.result.find((item:any)=>item.workspace_id===w.workspace_id).file_write_state,"REQUIRES_SIGNED_REINSTALL");
+  const got=await call(invoke,"get_workspace",{workspace_id:w.workspace_id});
+  assert.equal(got.result.file_write_backend_available,false);
+  const denied=await call(invoke,"create_directory",{workspace_id:w.workspace_id,path:"child",control_token:lease.control_token});
+  assert.equal(denied.code,"FILE_GRANT_RECOVERY_REQUIRED");
+  assert.equal(await fs.stat(path.join(work,"child")).then(()=>true,()=>false),false);
+  const revoked=await call(invoke,"unbind_workspace",{workspace_id:w.workspace_id,control_token:lease.control_token});
+  assert.equal(revoked.ok,true);
+  assert.equal((await call(invoke,"get_workspace",{workspace_id:w.workspace_id})).ok,false);
+ }finally{await store.release(lease.control_token);}
+}));

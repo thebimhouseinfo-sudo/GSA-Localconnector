@@ -40,8 +40,9 @@ export function withMacDirectoryCopies(base:NativeScopedFiles,directoryCopies:Na
  const legacy=["create_file","update_file","edit_file","apply_patch","create_directory","delete_file","copy_file","move_file"] as const;
  return {
   supportedOperations:Object.freeze([...new Set([...(base.supportedOperations??legacy),"copy_directory" as const])]),
+  ...(base.workspaceBindingState?{workspaceBindingState:base.workspaceBindingState.bind(base)}:{}),
   read:base.read.bind(base),createExclusive:base.createExclusive.bind(base),replaceIfHash:base.replaceIfHash.bind(base),makeDirectory:base.makeDirectory.bind(base),copyExclusive:base.copyExclusive.bind(base),moveExclusive:base.moveExclusive.bind(base),trashIfHash:base.trashIfHash.bind(base),
-  ...(recovery?{recoverableMutations:{replaceIfHash:recovery.replaceIfHash.bind(recovery),trashIfHash:recovery.trashIfHash.bind(recovery),...(recovery.readTransaction?{readTransaction:recovery.readTransaction.bind(recovery)}:{})}}:{}),
+  ...(recovery?{recoverableMutations:{...(recovery.supportsWorkspace?{supportsWorkspace:recovery.supportsWorkspace.bind(recovery)}:{}),replaceIfHash:recovery.replaceIfHash.bind(recovery),trashIfHash:recovery.trashIfHash.bind(recovery),...(recovery.readTransaction?{readTransaction:recovery.readTransaction.bind(recovery)}:{})}}:{}),
   directoryCopies:{inspect:directoryCopies.inspect.bind(directoryCopies),copy:directoryCopies.copy.bind(directoryCopies),readCopy:directoryCopies.readCopy.bind(directoryCopies)}
  };
 }
@@ -73,15 +74,16 @@ export async function bootstrapMcpTools(registry:WorkspaceRegistry,identityRoot=
  let files:Awaited<ReturnType<typeof loadMacScopedFiles>>|null=null;
  let fileBlockedReason:string|undefined;
  let directoryCopyBlockedReason:string|undefined;
- const reloadFiles=async()=>{
-  // An earlier signed backend must never survive changed durable scope.
+ const reloadFiles=async(provisionRuntimeGrants:readonly string[] = [],startup=false)=>{
+  // Revalidate each root from signed proofs; never reuse stale in-memory grants.
   files=null;
   fileBlockedReason=undefined;
   directoryCopyBlockedReason=undefined;
   if(process.platform==="darwin"&&owner?.lockFD===3){
    try{
     const authorize=(workspaceId:string,permission:WorkspacePermission)=>authorizeMcpWorkspace(registry,workspaceId,identityRoot,permission);
-    const base=await (fileLoaders?.base??loadMacScopedFiles)(registry,path.join(identityRoot,"scoped-files"),{ownerLockFD:owner.lockFD,authorize});
+    const base=await (fileLoaders?.base??loadMacScopedFiles)(registry,path.join(identityRoot,"scoped-files"),{ownerLockFD:owner.lockFD,authorize,provisionRuntimeGrants,
+      ...(startup?{authorizeStartupProvision:async(id:string,permission:WorkspacePermission)=>{await requirePersistedGrant(registry,id,identityRoot,permission);}}:{})});
     files=base;
     try{
      const directory=await (fileLoaders?.directory??loadCheckedMacDirectoryInstallation)(registry,path.join(identityRoot,"directory-copy"),base,{ownerLockFD:owner.lockFD,authorize});
@@ -92,7 +94,7 @@ export async function bootstrapMcpTools(registry:WorkspaceRegistry,identityRoot=
   }else fileBlockedReason="Scoped Mac files require the verified Mac owner lifetime";
   if(!files)directoryCopyBlockedReason=fileBlockedReason;
  };
- await reloadFiles();
+ await reloadFiles(registry.list().map(g=>g.id),true);
  let blockedReason:string|undefined;
  void installationRoot; // Retain stable argument position for existing callers; legacy VM is disabled.
  if(process.platform==="darwin"&&owner?.lockFD===3){
@@ -100,16 +102,16 @@ export async function bootstrapMcpTools(registry:WorkspaceRegistry,identityRoot=
   catch(error){blockedReason=error instanceof Error?error.message:"Mac host command adapter unavailable";}
  }else blockedReason="Native Mac command runner requires verified owner session";
  const dispatch=createReadOnlyTools(registry,files,runtime,journal,artifacts,logs,runtime,snapshots,null,null,controls,{
-  grantDirectory:identityRoot,
+  identityRoot,grantDirectory:identityRoot,
   processPersistence,
   fileBackendState:()=>({files,fileBlockedReason,directoryCopyBlockedReason}),
-  onScopeChanged:async kind=>{
+  onScopeChanged:async (kind,boundIds)=>{
    // A selected bind may resolve its own pending issue but not unrelated stale
    // pins. Unbinding cannot prove that an initial recovery warning was resolved.
    const remaining=await inspectStartupIssue(identityRoot);
    if(kind==="bind")workspaceStartupIssue=remaining;
    else if(remaining)workspaceStartupIssue=remaining;
-   await reloadFiles();
+   await reloadFiles(kind==="bind"?boundIds:[]);
   }
  });
  const invoke=async(call:ToolCall):Promise<ToolResult>=>{

@@ -7,7 +7,7 @@ import {FileTransactionError,fileTransactionOutcome,type FileTransactionIntent,t
 /** Uncertain outcomes deliberately have no synthetic legacy receipt fields. */
 export type RecoverableMutationResult=MutationReceipt|(FileTransactionOutcome & Partial<Record<keyof MutationReceipt,never>>);
 const MAX_BYTES=8*1024*1024;
-export class MutationError extends Error {constructor(public readonly code:"INVALID_ARGUMENTS"|"FILE_TOO_LARGE",message:string){super(message);}}
+export class MutationError extends Error {constructor(public readonly code:"INVALID_ARGUMENTS"|"FILE_TOO_LARGE"|"SECURITY_BLOCKED",message:string){super(message);}}
 function validate(ref:ScopedFileRef):void{
  if(!ref.workspace_id)throw new MutationError("INVALID_ARGUMENTS","Missing Workspace");
  validateWorkspaceRelative(ref.path);
@@ -36,6 +36,7 @@ function observedOutcome(value:FileTransactionOutcome,ref:ScopedFileRef,operatio
 async function replace(io:NativeScopedFiles,ref:ScopedFileRef,bytes:Uint8Array,expectedSha256:string):Promise<RecoverableMutationResult>{
  const afterSha256=sha256(bytes);
  if(io.recoverableMutations){
+  if(io.recoverableMutations.supportsWorkspace?.(ref.workspace_id)===false)throw new MutationError("SECURITY_BLOCKED","Recovery backend is unavailable for this workspace");
   const outcome=await io.recoverableMutations.replaceIfHash(ref,bytes,expectedSha256);
   return observedOutcome(outcome,ref,"replace",expectedSha256,afterSha256);
  }
@@ -97,6 +98,7 @@ export async function createDirectory(io:NativeScopedFiles,ref:ScopedFileRef):Pr
 export async function trashFile(io:NativeScopedFiles,ref:ScopedFileRef,expectedSha256:string):Promise<RecoverableMutationResult>{
  ref=captureRef(ref);const snap=await io.read(ref,MAX_BYTES);requireExpectedHash(snap.bytes,expectedSha256);
  if(io.recoverableMutations){
+  if(io.recoverableMutations.supportsWorkspace?.(ref.workspace_id)===false)throw new MutationError("SECURITY_BLOCKED","Recovery backend is unavailable for this workspace");
   const outcome=await io.recoverableMutations.trashIfHash(ref,expectedSha256);
   return observedOutcome(outcome,ref,"trash",expectedSha256,null);
  }
@@ -124,6 +126,7 @@ export async function moveFile(io:NativeScopedFiles,source:ScopedFileRef,dest:Sc
  if(!io.recoverableMutations){
   await io.moveExclusive(source,dest,expectedSha256);return receipt(dest,null,expectedSha256);
  }
+ if(io.recoverableMutations.supportsWorkspace?.(source.workspace_id)===false)throw new MutationError("SECURITY_BLOCKED","Recovery backend is unavailable for the source workspace");
  // Exclusive copy must be fully acknowledged before source removal is attempted.
  await io.copyExclusive(source,dest,expectedSha256);
  const base={operation:"move" as const,source,destination:dest,expected_sha256:expectedSha256,destination_created:true as const};

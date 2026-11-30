@@ -12,6 +12,8 @@ import type {WorkspaceRegistry} from "../core/workspace.js";
 import type {WorkspaceGrant,WorkspacePermission} from "../core/contracts.js";
 import {validateWorkspaceRelative} from "../core/workspace-path.js";
 import {identityDirectory} from "../local/identity.js";
+import {verifyMacOwner} from "../local/mac-owner.js";
+import {runtimeGrantDirectory} from "./macos-runtime-grant.js";
 import {MAC_FILE_RECOVERY_ACTIVATION_BLOCKED} from "./macos-file-recovery.js";
 import {requireMacRecoveryQualification} from "./macos-recovery-evidence.js";
 import {loadCheckedMacRecoveryInstallation} from "./macos-recovery-installation.js";
@@ -93,8 +95,17 @@ async function command(executable:string,args:string[],input:string,max:number,o
   stdout.on("data",(b:Buffer)=>{if(output.length+b.length>max)abort("MUTATION_OUTCOME_UNKNOWN: output limit");else output=Buffer.concat([output,b]);});stderr.on("data",(b:Buffer)=>{diagnostics+=b.length;if(diagnostics>65536)abort("Helper diagnostics limit");});child.on("error",e=>{error=e;});stdin.on("error",()=>{});child.on("close",code=>{clearTimeout(timer);if(error||code!==0)reject(error??Error("MUTATION_OUTCOME_UNKNOWN: helper failed"));else resolve(output);});stdin.end(input);
  });
 }
-type Bound={id:string;root:string;rootIdentity:{device:string;inode:string};revision:number;role:"workspace"|"reference";artifacts:Record<string,string>;presign_sha256:string;code_sha256:string};
-export interface MacScopedFilesOptions {ownerLockFD?:3;authorize?:(workspaceId:string,permission:WorkspacePermission)=>Promise<void>}
+type RecoveryBinding={root:string;rootIdentity:{device:string;inode:string};artifacts:Record<string,string>;code_sha256:string};
+type Bound={id:string;root:string;rootIdentity:{device:string;inode:string};revision:number;role:"workspace"|"reference";artifacts:Record<string,string>;presign_sha256:string;code_sha256:string;recovery?:RecoveryBinding};
+export interface MacScopedFilesOptions {
+ ownerLockFD?:3;
+ authorize?:(workspaceId:string,permission:WorkspacePermission)=>Promise<void>;
+ /** IDs explicitly selected by a successful controller bind or the durable
+  * registry of a verified owner during startup. */
+ provisionRuntimeGrants?:readonly string[];
+ /** Startup performs private provisioning, not workspace I/O. */
+ authorizeStartupProvision?:(workspaceId:string,permission:WorkspacePermission)=>Promise<void>;
+}
 /** Host-only proposed extension; not in shared MCP catalog and not automatically active. */
 export interface MacScopedNativeFiles extends NativeScopedFiles {
  renameDirectoryExclusive(source:ScopedFileRef,destination:ScopedFileRef):Promise<void>;
@@ -135,16 +146,162 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
  requireMacFileBuild(proof.build);
  if(proof.build.hostRelease!==proof.hostRelease||proof.build.arch!==proof.arch)blocked("Invalid release host binding");
  if(!candidate)requireMacFileEvidence(proof.evidence,proof.build);
- if(proof.grants.length!==registry.list().length)blocked("Scoped file grant set changed");
- const bindings=new Map<string,Bound>();
- for(const b of proof.grants as Bound[]){if(!b||typeof b.id!=="string"||!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(b.id)||bindings.has(b.id)||!b.artifacts||typeof b.root!=="string"||!b.rootIdentity||b.presign_sha256!==proof.build.release_sha256||b.code_sha256!==proof.build.code_sha256||!Number.isSafeInteger(b.revision)||b.revision<1||!["workspace","reference"].includes(b.role))blocked("Invalid grant binding");bindings.set(b.id,b);}
+ const runtimeEnabled=proof.runtimeGrants===1;
+ if(!runtimeEnabled&&proof.grants.length!==registry.list().length)blocked("Scoped file grant set changed");
+ // Authenticate the original installation and immutable release, but authorize
+ // each root independently. Descendants are resolved by the native broker.
+ const roleOf=(grant:WorkspaceGrant)=>grant.role??(grant.permissions.includes("write")?"workspace":"reference");
+ const matches=(bound:Bound|undefined,grant:WorkspaceGrant):boolean=>!!bound&&bound.id===grant.id&&bound.root===grant.canonicalRoot&&bound.revision===grant.revision&&bound.role===roleOf(grant)&&bound.rootIdentity.device===grant.rootIdentity.device&&bound.rootIdentity.inode===grant.rootIdentity.inode;
+ const validateBound=(b:Bound)=>{
+  if(!b||typeof b.id!=="string"||!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(b.id)||!b.artifacts||typeof b.root!=="string"||!b.rootIdentity||b.presign_sha256!==proof.build.release_sha256||b.code_sha256!==proof.build.code_sha256||!Number.isSafeInteger(b.revision)||b.revision<1||!["workspace","reference"].includes(b.role))blocked("Invalid grant binding");
+ };
+ const originalBindings=new Map<string,Bound>(),bindings=new Map<string,Bound>(),bindingDirectories=new Map<string,string>();
+ for(const b of proof.grants as Bound[]){validateBound(b);if(originalBindings.has(b.id))blocked("Invalid duplicate grant binding");originalBindings.set(b.id,b);}
+ // Historical recovery storage is private even when its workspace is revoked.
+ // Enrolling a new root must not expose retained recovery captures.
+ const protectRecoveryRoots=async()=>{
+  for(const b of proof.grants){
+   if(!b.recovery)continue;
+   if(typeof b.recovery.root!=="string"||!b.recovery.rootIdentity)blocked("Invalid protected recovery root");
+   await assertMacFileInstallationSeparated(registry,b.recovery.root);
+   const st=await fs.lstat(b.recovery.root,{bigint:true});
+   if(String(st.dev)!==b.recovery.rootIdentity.device||String(st.ino)!==b.recovery.rootIdentity.inode)blocked("Protected recovery root changed");
+  }
+ };
+ if(runtimeEnabled)await protectRecoveryRoots();
+ const runtimeRoot=path.join(installationRoot,".runtime-grants-v1");
+ const selectedForProvision=new Set(runtimeEnabled?options.provisionRuntimeGrants??[]:[]);
+ const runtimeDirectory=(grant:WorkspaceGrant)=>runtimeGrantDirectory(installationRoot,grant);
+ const exists=async(p:string)=>{try{await fs.lstat(p);return true;}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return false;throw error;}};
+ const grantSyncRequired=():never=>{throw Object.assign(Error("Signed runtime workspace grant is not ready; inspect or explicitly rebind the workspace"),{code:"FILE_GRANT_SYNC_REQUIRED"});};
+ const bindingState=(id:string):"CURRENT"|"PENDING_RUNTIME_GRANT"=>{
+  const grant=registry.get(id);return grant&&matches(bindings.get(id),grant)?"CURRENT":"PENDING_RUNTIME_GRANT";
+ };
+ async function readRuntimeBinding(grant:WorkspaceGrant,dir:string):Promise<Bound>{
+  await protectedDirectory(runtimeRoot);await protectedDirectory(dir);
+  const record=JSON.parse((await protectedRead(path.join(dir,"binding.json"),65536)).toString());
+  if(typeof record.body!=="string"||typeof record.hmac!=="string"||!/^[a-f0-9]{64}$/.test(record.hmac)||!timingSafeEqual(createHmac("sha256",key).update(record.body).digest(),Buffer.from(record.hmac,"hex")))blocked("Invalid runtime grant proof");
+  const value=JSON.parse(record.body);
+  if(value.format!=="gsa-runtime-root-v1"||value.release_sha256!==proof.build.release_sha256||value.code_sha256!==proof.build.code_sha256)blocked("Runtime grant release differs");
+  const bound=value.binding as Bound;validateBound(bound);if(!matches(bound,grant))blocked("Runtime grant differs from current workspace");
+  return bound;
+ }
+ async function provisionRuntimeBinding(grant:WorkspaceGrant,final:string):Promise<void>{
+  if(!runtimeEnabled||options.ownerLockFD!==3||!options.authorize||!selectedForProvision.has(grant.id))grantSyncRequired();
+  const authorize=options.authorizeStartupProvision??options.authorize!;
+  const permission=grant.permissions.includes("write")?"write":"read";
+  const selected=await assertMacFileInstallationSeparated(registry,installationRoot);
+  await verifyMacOwner(path.dirname(installationRoot));
+  await assertMacFileInstallationSeparated(registry,path.dirname(installationRoot));
+  await protectRecoveryRoots();
+  await authorize(grant.id,permission);
+  if(!isDeepStrictEqual(registry.get(grant.id),grant)||!isDeepStrictEqual(registry.list(),selected))grantSyncRequired();
+  const release=await protectedRead(path.join(installationRoot,"release-broker"),16*1024*1024);
+  if(sha(release)!==proof.build.release_sha256)blocked("Qualified release bytes changed");
+  try{await fs.mkdir(runtimeRoot,{mode:0o700});}catch(error){if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error;}
+  await protectedDirectory(runtimeRoot);
+  const stage=await fs.mkdtemp(path.join(runtimeRoot,".stage-"));
+  let published=false;
+  try{
+   await protectedDirectory(stage);
+   const app=path.join(stage,"Broker.app"),contents=path.join(app,"Contents"),macos=path.join(contents,"MacOS"),binary=path.join(macos,"broker");
+   for(const dir of [app,contents,macos])await fs.mkdir(dir,{mode:0o700});
+   await fs.writeFile(binary,release,{mode:0o500,flag:"wx"});
+   const role=roleOf(grant);
+   const info={CFBundleExecutable:"broker",CFBundleIdentifier:"local.gsa.scoped."+grant.id,CFBundleName:"Broker",CFBundlePackageType:"APPL",CFBundleVersion:"1",GSAWorkspaceID:grant.id,GSAWorkspaceRole:role,GSAWorkspaceRoot:grant.canonicalRoot,GSARevision:grant.revision,GSADevice:grant.rootIdentity.device,GSAInode:grant.rootIdentity.inode};
+   const plist=async(value:unknown)=>command("/usr/bin/plutil",["-convert","xml1","-o","-","-"],JSON.stringify(value),65536);
+   const infoFile=path.join(contents,"Info.plist"),entitlementFile=path.join(stage,"entitlements.plist");
+   await fs.writeFile(infoFile,await plist(info),{mode:0o600,flag:"wx"});
+   const right="com.apple.security.temporary-exception.files.absolute-path."+(role==="reference"?"read-only":"read-write");
+   await fs.writeFile(entitlementFile,await plist({"com.apple.security.app-sandbox":true,[right]:[grant.canonicalRoot+"/"]}),{mode:0o600,flag:"wx"});
+   // Sign only the existing qualified release, with exactly one authorized root.
+   await command("/usr/bin/codesign",["--force","--sign","-","--entitlements",entitlementFile,app],"",65536,3);
+   const signature=path.join(contents,"_CodeSignature");
+   await fs.chmod(signature,0o700);await fs.chmod(path.join(signature,"CodeResources"),0o600);
+   const artifacts:Record<string,string>={};
+   for(const name of ["Contents/MacOS/broker","Contents/Info.plist","Contents/_CodeSignature/CodeResources"])artifacts[name]=sha(await protectedRead(path.join(app,name),16*1024*1024));
+   const bound:Bound={id:grant.id,root:grant.canonicalRoot,rootIdentity:grant.rootIdentity,revision:grant.revision,role,artifacts,presign_sha256:proof.build.release_sha256,code_sha256:proof.build.code_sha256};
+   await validateBundle(app,bound,await protectedRead(infoFile,65536));
+   if(await normalizedCodeSha256(binary)!==proof.build.code_sha256)blocked("Runtime broker release code changed");
+   // Recovery uses separately qualified code and a private same-volume capture
+   // root. Never substitute the BASE broker for compare-and-mutate operations.
+   if(role==="workspace"&&typeof proof.recoveryQualification==="string"){
+    const qualified=requireMacRecoveryQualification(Buffer.from(proof.recoveryQualification,"utf8"),proof.recoveryBuild);
+    if(qualified.host_release!==os.release()||qualified.arch!==process.arch)blocked("Recovery qualification differs");
+    const recoveryRelease=await protectedRead(path.join(installationRoot,"release-recovery-broker"),16*1024*1024);
+    if(sha(recoveryRelease)!==qualified.release_sha256)blocked("Qualified recovery release changed");
+    const recoveryParent=path.join(path.dirname(installationRoot),"file-recovery");
+    try{await fs.mkdir(recoveryParent,{mode:0o700});}catch(error){if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error;}
+    await protectedDirectory(recoveryParent);
+    // A different-volume workspace can still receive the BASE grant. Recovery
+    // requires a separately approved private same-volume capture location.
+    const parentStat=await fs.lstat(recoveryParent,{bigint:true});
+    if(String(parentStat.dev)===grant.rootIdentity.device){
+     const recoveryRoot=path.join(recoveryParent,grant.id+"-r"+grant.revision);
+     try{await fs.mkdir(recoveryRoot,{mode:0o700});}catch(error){if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error;}
+     await protectedDirectory(recoveryRoot);
+     await assertMacFileInstallationSeparated(registry,recoveryRoot);
+     const rs=await fs.lstat(recoveryRoot,{bigint:true}),rootIdentity={device:String(rs.dev),inode:String(rs.ino)};
+     if(rootIdentity.device!==grant.rootIdentity.device)blocked("Recovery volume changed");
+     // Never adopt an occupied root without an authenticated binding.
+     const entries=await fs.opendir(recoveryRoot);try{if(await entries.read())blocked("Unbound recovery root is occupied");}finally{await entries.close();}
+     const recApp=path.join(stage,"RecoveryBroker.app"),recContents=path.join(recApp,"Contents"),recMacos=path.join(recContents,"MacOS"),recBinary=path.join(recMacos,"recovery-broker");
+     for(const dir of [recApp,recContents,recMacos])await fs.mkdir(dir,{mode:0o700});
+     await fs.writeFile(recBinary,recoveryRelease,{mode:0o500,flag:"wx"});
+     const recInfo={CFBundleExecutable:"recovery-broker",CFBundleIdentifier:"local.gsa.recovery."+grant.id,CFBundleName:"RecoveryBroker",CFBundlePackageType:"APPL",CFBundleVersion:"1",GSARecoveryProtocol:"gsa-file-recovery-v1",GSAWorkspaceRoot:grant.canonicalRoot,GSARecoveryRoot:recoveryRoot,GSAWorkspaceID:grant.id,GSARevision:grant.revision,GSADevice:grant.rootIdentity.device,GSAInode:grant.rootIdentity.inode,GSARecoveryDevice:rootIdentity.device,GSARecoveryInode:rootIdentity.inode};
+     const recInfoFile=path.join(recContents,"Info.plist"),recEntitlementFile=path.join(stage,"recovery-entitlements.plist");
+     const recProfile={"com.apple.security.app-sandbox":true,"com.apple.security.temporary-exception.files.absolute-path.read-write":[grant.canonicalRoot+"/",recoveryRoot+"/"]};
+     await fs.writeFile(recInfoFile,await plist(recInfo),{mode:0o600,flag:"wx"});
+     await fs.writeFile(recEntitlementFile,await plist(recProfile),{mode:0o600,flag:"wx"});
+     await command("/usr/bin/codesign",["--force","--sign","-","--entitlements",recEntitlementFile,recApp],"",65536,3);
+     const recSignature=path.join(recContents,"_CodeSignature");await fs.chmod(recSignature,0o700);await fs.chmod(path.join(recSignature,"CodeResources"),0o600);
+     await command("/usr/bin/codesign",["--verify","--strict",recApp],"",65536);
+     const signed=await command("/usr/bin/codesign",["--display","--entitlements",":-",recApp],"",65536);
+     const observed=JSON.parse((await command("/usr/bin/plutil",["-convert","json","-o","-","-"],signed.toString("utf8"),65536)).toString());
+     if(!isDeepStrictEqual(observed,recProfile)||await normalizedCodeSha256(recBinary)!==qualified.code_sha256)blocked("Runtime recovery code or profile changed");
+     const recArtifacts:Record<string,string>={};
+     for(const name of ["Contents/MacOS/recovery-broker","Contents/Info.plist","Contents/_CodeSignature/CodeResources"])recArtifacts[name]=sha(await protectedRead(path.join(recApp,name),16*1024*1024));
+     const after=await fs.lstat(recoveryRoot,{bigint:true});if(String(after.dev)!==rootIdentity.device||String(after.ino)!==rootIdentity.inode)blocked("Runtime recovery root changed");
+     await assertMacFileInstallationSeparated(registry,recoveryRoot);
+     bound.recovery={root:recoveryRoot,rootIdentity,artifacts:recArtifacts,code_sha256:qualified.code_sha256};
+    }
+   }
+   const body=JSON.stringify({format:"gsa-runtime-root-v1",release_sha256:proof.build.release_sha256,code_sha256:proof.build.code_sha256,binding:bound});
+   const record=path.join(stage,"binding.json");
+   await fs.writeFile(record,JSON.stringify({body,hmac:createHmac("sha256",key).update(body).digest("hex")}),{mode:0o600,flag:"wx"});
+   const sync=async(file:string)=>{const handle=await fs.open(file,constants.O_RDONLY|constants.O_NOFOLLOW);try{await handle.sync();}finally{await handle.close();}};
+   // Every private staged file and directory must be durable before publication.
+   const syncTree=async(dir:string):Promise<void>=>{
+    await protectedDirectory(dir);
+    for(const entry of await fs.readdir(dir,{withFileTypes:true})){
+     const file=path.join(dir,entry.name);
+     if(entry.isDirectory())await syncTree(file);
+     else{await protectedRead(file,16*1024*1024);await sync(file);}
+    }
+    await sync(dir);
+   };
+   await syncTree(stage);
+   if(bound.recovery){await sync(bound.recovery.root);await sync(path.dirname(bound.recovery.root));}
+   await verifyMacOwner(path.dirname(installationRoot));
+   const checked=await assertMacFileInstallationSeparated(registry,installationRoot);
+   await assertMacFileInstallationSeparated(registry,path.dirname(installationRoot));
+   await protectRecoveryRoots();
+   await authorize(grant.id,permission);
+   if(!isDeepStrictEqual(checked,selected)||!isDeepStrictEqual(registry.list(),selected)||!isDeepStrictEqual(registry.get(grant.id),grant)||await exists(final))grantSyncRequired();
+   // Only complete, verified stages can become an independently loadable grant.
+   await fs.rename(stage,final);published=true;
+   await sync(runtimeRoot);await sync(installationRoot);
+   await authorize(grant.id,permission);
+   if(!isDeepStrictEqual(registry.list(),selected))grantSyncRequired();
+  }finally{if(!published)await fs.rm(stage,{recursive:true,force:true});}
+ }
  async function invoke(ref:ScopedFileRef,operation:string,extra:Record<string,unknown>={},destination?:ScopedFileRef,beforeExecute?:()=>Promise<void>){
   validateWorkspaceRelative(ref.path);const grant=registry.requireGrant(ref.workspace_id,operation==="read"?"read":"write");registry.requireGrant(ref.workspace_id,"read");
   if(destination&&(destination.workspace_id!==ref.workspace_id))blocked("Cross-root operation denied");if(destination)validateWorkspaceRelative(destination.path);
   await options.authorize?.(ref.workspace_id,operation==="read"?"read":"write");
-  const bound=bindings.get(grant.id);
-  if(!bound||bound.root!==grant.canonicalRoot||bound.revision!==grant.revision||bound.role!==roleOf(grant)||bound.rootIdentity.device!==grant.rootIdentity.device||bound.rootIdentity.inode!==grant.rootIdentity.inode)blocked("Scoped file grant changed; reinstall required");
-  const dir=path.join(installationRoot,grant.id);await protectedDirectory(dir);
+  requirePinned(grant,operation==="read"?"read":"write");
+  const bound=bindings.get(grant.id)!;
+  const dir=bindingDirectories.get(grant.id)!;await protectedDirectory(dir);
   const app=path.join(dir,"Broker.app"),binary=path.join(app,"Contents/MacOS/broker");
   for(const directory of [app,path.join(app,"Contents"),path.join(app,"Contents/MacOS"),path.join(app,"Contents/_CodeSignature")])await protectedDirectory(directory);
   const expected=["Contents/MacOS/broker","Contents/Info.plist","Contents/_CodeSignature/CodeResources"];
@@ -154,6 +311,7 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
   await validateBundle(app,bound,infoBytes!);
   await beforeExecute?.();
   const selected=await assertMacFileInstallationSeparated(registry,installationRoot);
+  if(runtimeEnabled)await protectRecoveryRoots();
   await options.authorize?.(ref.workspace_id,operation==="read"?"read":"write");
   requirePinned(grant,operation==="read"?"read":"write");
   if(!isDeepStrictEqual(registry.list(),selected))blocked("Scoped file roots changed before dispatch");
@@ -170,7 +328,7 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
  const requirePinned=(captured:WorkspaceGrant,permission:WorkspacePermission)=>{
   const current=registry.requireGrant(captured.id,permission),bound=bindings.get(captured.id);
   if(current.canonicalRoot!==captured.canonicalRoot||current.revision!==captured.revision||current.role!==captured.role||current.rootIdentity.device!==captured.rootIdentity.device||current.rootIdentity.inode!==captured.rootIdentity.inode||current.permissions.length!==captured.permissions.length||!current.permissions.every(p=>captured.permissions.includes(p)))blocked("Scoped file grant changed during copy");
-  if(!bound||bound.root!==captured.canonicalRoot||bound.revision!==captured.revision||bound.role!==roleOf(captured)||bound.rootIdentity.device!==captured.rootIdentity.device||bound.rootIdentity.inode!==captured.rootIdentity.inode)blocked("Scoped file grant changed; reinstall required");
+  if(!matches(bound,captured))grantSyncRequired();
  };
  const readSnapshot=async(ref:ScopedFileRef,maxBytes:number,beforeExecute?:()=>Promise<void>)=>{
   if(!Number.isSafeInteger(maxBytes)||maxBytes<0||maxBytes>MAX)throw Error("READ_LIMIT_EXCEEDED");
@@ -178,7 +336,6 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
   if(data.length>maxBytes||sha(data)!==r.sha256)blocked("Invalid broker read receipt");
   return {bytes:data,sha256:r.sha256,kind:"file" as const};
  };
- const roleOf=(grant:WorkspaceGrant)=>grant.role??(grant.permissions.includes("write")?"workspace":"reference");
  async function validateBundle(app:string,bound:Bound,infoBytes:Buffer):Promise<void>{
   await command("/usr/bin/codesign",["--verify","--strict",app],"",65536);
   const info=JSON.parse((await command("/usr/bin/plutil",["-convert","json","-o","-","-"],infoBytes.toString("utf8"),65536)).toString());
@@ -189,9 +346,9 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
   const sandbox="com.apple.security.app-sandbox",rights="com.apple.security.temporary-exception.files.absolute-path."+(bound.role==="reference"?"read-only":"read-write");
   if(!entitlements||Object.keys(entitlements).length!==2||entitlements[sandbox]!==true||!Array.isArray(entitlements[rights])||entitlements[rights].length!==1||entitlements[rights][0]!==bound.root+"/")blocked("Invalid signed broker entitlements");
  }
- async function validateInstalled(grant:WorkspaceGrant):Promise<void>{
-  requirePinned(grant,"read");const bound=bindings.get(grant.id)!;
-  const dir=path.join(installationRoot,grant.id),app=path.join(dir,"Broker.app");
+ async function validateInstalled(grant:WorkspaceGrant,bound:Bound,dir:string):Promise<void>{
+  if(!matches(bound,grant)||!isDeepStrictEqual(registry.get(grant.id),grant))grantSyncRequired();
+  const app=path.join(dir,"Broker.app");
   for(const directory of [dir,app,path.join(app,"Contents"),path.join(app,"Contents/MacOS"),path.join(app,"Contents/_CodeSignature")])await protectedDirectory(directory);
   const expected=["Contents/MacOS/broker","Contents/Info.plist","Contents/_CodeSignature/CodeResources"];
   if(Object.keys(bound.artifacts).length!==expected.length)blocked("Invalid broker manifest");
@@ -199,10 +356,33 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
   for(const relative of expected){const bytes=await protectedRead(path.join(app,relative),16*1024*1024),digest=bound.artifacts[relative];if(typeof digest!=="string"||!/^[a-f0-9]{64}$/.test(digest)||sha(bytes)!==digest)blocked("Broker changed");if(relative==="Contents/Info.plist")info=bytes;}
   await validateBundle(app,bound,info!);
   if(await normalizedCodeSha256(path.join(app,"Contents/MacOS/broker"))!==proof.build.code_sha256)blocked("Broker release code changed");
-  requirePinned(grant,"read");
+  if(!isDeepStrictEqual(registry.get(grant.id),grant))grantSyncRequired();
  }
- // Loading must not advertise a stale installation for the currently selected roots.
- for(const grant of registry.list())await validateInstalled(pin(grant.id,"read"));
+ const selected=registry.list();
+ for(const grant of selected){
+  const original=originalBindings.get(grant.id);
+  if(original&&matches(original,grant)){
+   const dir=path.join(installationRoot,grant.id);
+   await validateInstalled(grant,original,dir);
+   bindings.set(grant.id,original);bindingDirectories.set(grant.id,dir);
+   continue;
+  }
+  // Same revision with conflicting identity/role is corruption, not a new grant.
+  if(!runtimeEnabled||original?.revision===grant.revision)blocked("Scoped file grant changed; reinstall required");
+  try{
+   const dir=runtimeDirectory(grant);
+   if(await exists(runtimeRoot))await protectedDirectory(runtimeRoot);
+   if(!await exists(dir)){
+    if(!selectedForProvision.has(grant.id))continue;
+    await provisionRuntimeBinding(grant,dir);
+   }
+   const bound=await readRuntimeBinding(grant,dir);
+   await validateInstalled(grant,bound,dir);
+   bindings.set(grant.id,bound);bindingDirectories.set(grant.id,dir);
+  }catch{/* Invalid or unready runtime grant cannot dispatch. Other roots remain usable. */}
+ }
+ if(!isDeepStrictEqual(registry.list(),selected))blocked("Scoped file roots changed while loading");
+ await assertMacFileInstallationSeparated(registry,installationRoot);
  // The checked constructor is concretely wired, but production activation is a
  // source-controlled decision requiring native evidence and reviewed installation.
  // Proof bytes are HMAC-pinned above. Eligibility never alone enables a write;
@@ -218,7 +398,7 @@ async function constructMacScopedFiles(registry:WorkspaceRegistry,installationRo
  }
  const supportedOperations:readonly NativeFileOperation[]=Object.freeze(["create_file","create_directory","copy_file",...(recoverableMutations?["update_file","edit_file","apply_patch","delete_file","move_file"] as const:[])]);
  return {
-  supportedOperations,...(recoverableMutations?{recoverableMutations}:{}),
+  supportedOperations,workspaceBindingState:bindingState,...(recoverableMutations?{recoverableMutations}:{}),
   read:readSnapshot,
   async createExclusive(ref,data){await invoke(ref,"create",{base64:bytes(data)});},
   async replaceIfHash(ref,data,hash){await invoke(ref,"replace",{base64:bytes(data),expectedSha256:expected(hash)});},

@@ -15,6 +15,8 @@ export interface MutationReceipt {
 export interface NativeScopedFiles {
  /** Optional MCP mutation subset. Omission retains the complete legacy contract. */
  readonly supportedOperations?:readonly NativeFileOperation[];
+ /** Advisory native root binding, never a substitute for per-operation authorization. */
+ readonly workspaceBindingState?:(workspaceId:string)=>"CURRENT"|"PENDING_RUNTIME_GRANT";
  /** Optional native durable-mutation path. The adapter persists the bound intent
   * before effects and returns readback observations, never a boolean receipt.
   * Presence alone does not activate MCP operations or certify containment. */
@@ -35,6 +37,8 @@ export interface NativeDirectoryCopies {
  readCopy(copyId:string):Promise<DirectoryCopyOutcome>;
 }
 export interface NativeRecoverableFileMutations {
+ /** Optional per-root readiness. Absence retains the legacy all-root contract. */
+ readonly supportsWorkspace?:(workspaceId:string)=>boolean;
  replaceIfHash(ref:ScopedFileRef,bytes:Uint8Array,expectedSha256:string):Promise<FileTransactionOutcome>;
  trashIfHash(ref:ScopedFileRef,expectedSha256:string):Promise<FileTransactionOutcome>;
  /** Explicit readback only; never retries a native mutation. */
